@@ -140,6 +140,11 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.17
+
+- 合入朋友的 PR #1（SSSSmallSlimeSmile）：反代子进程改用 `detached: true` + `unref()` 启动（`windowsHide` 不变），插件 reload 不再把 8786/8377 带走，「聊到一半就中断」不再出现。`wb login` 仍走普通 spawn。本地实测 detached + windowsHide 不弹窗、conhost 数量不变。
+- 加上 0.1.16 的两处：MiniMax「签到（全部）」领完复核状态、失败写明原因；积分包区限高滚动，不再拖长卡片。
+
 ### 0.1.16
 
 - 修 **「签到（全部）」里 MiniMax 没签上**：MiniMax 签到状态接口给出可领，点到头部「签到（全部）」时也会走到它；现在领完会再读一次状态复核，没变已签就如实报错。顶部提示里「今天已签过」和失败原因也写得明白了。

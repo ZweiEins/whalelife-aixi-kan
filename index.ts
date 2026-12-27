@@ -1365,8 +1365,8 @@ async function startRelay(account: any, index: number) {
   const intl = isIntl(account);
   if (!intl && (!home || !existsSync(home))) return { ok: false, port, error: "找不到这个号的 waygate 目录（" + (home || "空") + "）" };
   const { log } = intl
-    ? spawnNode([intlScript("wb-proxy.mjs"), "serve", "--port", String(port)], intlEnv(account), "relay-" + port)
-    : spawnWb(["--port", String(port), "--verbose"], home, "relay-" + port);
+    ? spawnNode([intlScript("wb-proxy.mjs"), "serve", "--port", String(port)], intlEnv(account), "relay-" + port, false, true)
+    : spawnWb(["--port", String(port), "--verbose"], home, "relay-" + port, false, true);
   for (let i = 0; i < 24; i++) {
     await sleep(250);
     if (await probePort(port)) {
@@ -1437,12 +1437,12 @@ function wbEntry() {
 /**
  * 起一个 wb。压住控制台窗口，也不给它自己的控制台：
  * · windowsHide 让 cmd/node 不弹窗
- * · **不要 detached** —— Windows 上 detached 反而给子进程单开一个控制台，就是之前那个黑框
+ * · detach 只给反代用（detached + unref）：Windows 2026-12-28 实测 detached + windowsHide 不弹窗、conhost 不变；reload 不再把反代带走
  * · 输出直接写 data/logs/<名字>.log 的**文件句柄**，不走管道：
  *   管道在父进程退出时会断，wb 再写日志就 EPIPE 崩掉；文件句柄不依赖父进程，
  *   插件重载、宿主重启都不影响已经在跑的反代。
  */
-function spawnWb(args: string[], home: string, logName: string, fresh = false) {
+function spawnWb(args: string[], home: string, logName: string, fresh = false, detach = false) {
   mkdirSync(LOG_DIR, { recursive: true });
   const log = join(LOG_DIR, safeName(logName) + ".log");
   if (fresh) {
@@ -1455,10 +1455,11 @@ function spawnWb(args: string[], home: string, logName: string, fresh = false) {
   const fd = openSync(log, "a");
   const entry = wbEntry();
   const env = { ...process.env, WAYGATE_HOME: home };
-  const opts: any = { windowsHide: true, stdio: ["ignore", fd, fd], env };
+  const opts: any = { windowsHide: true, stdio: ["ignore", fd, fd], env, ...(detach ? { detached: true } : {}) };
   const child = entry
     ? spawn(process.execPath, [entry, ...args], opts)
     : spawn("cmd.exe", ["/c", "wb", ...args], opts);
+  if (detach) child.unref();
   child.on("error", () => {});
   try {
     closeSync(fd);
@@ -1473,7 +1474,7 @@ function intlEnv(account: any) {
   return { WB_AUTH_FILE: String(account?.credentialPath || "") || INTL_AUTH };
 }
 /** 跑一个后台 node 进程（用 spawnNode 起反代/登录时不用 wb） */
-function spawnNode(args: string[], env: Record<string, string>, logName: string, fresh = false) {
+function spawnNode(args: string[], env: Record<string, string>, logName: string, fresh = false, detach = false) {
   mkdirSync(LOG_DIR, { recursive: true });
   const log = join(LOG_DIR, safeName(logName) + ".log");
   if (fresh) {
@@ -1484,8 +1485,9 @@ function spawnNode(args: string[], env: Record<string, string>, logName: string,
     shrinkLog(log);
   }
   const fd = openSync(log, "a");
-  const opts: any = { windowsHide: true, stdio: ["ignore", fd, fd], env: { ...process.env, ...env } };
+  const opts: any = { windowsHide: true, stdio: ["ignore", fd, fd], env: { ...process.env, ...env }, ...(detach ? { detached: true } : {}) };
   const child = spawn(process.execPath, args, opts);
+  if (detach) child.unref();
   child.on("error", () => {});
   try {
     closeSync(fd);
@@ -1646,8 +1648,8 @@ function setRelayIntent(id: string, on: boolean) {
 }
 let healing = false;
 /**
- * 宿主重启、插件重载都会把插件起的 wb 一起带走（它俩在同一个进程组里）。
- * 所以不靠 detached 保命（那会冒出控制台窗口），改成加载后自己把该开的重新拉起来。
+ * 宿主重启、插件重载时，现在反代已用 detached + unref 起（2026-12-28 实测不会弹窗），
+ * 不会再被带走；healRelays 留着当兜底，加载后检查端口没在听就拉起来。
  */
 async function healRelays() {
   if (healing) return { healed: [] as string[], skipped: [] as string[] };
@@ -1672,9 +1674,9 @@ async function healRelays() {
       }
       try {
         if (isIntl(a)) {
-          spawnNode([intlScript("wb-proxy.mjs"), "serve", "--port", String(port)], intlEnv(a), "relay-" + port);
+          spawnNode([intlScript("wb-proxy.mjs"), "serve", "--port", String(port)], intlEnv(a), "relay-" + port, false, true);
         } else {
-          spawnWb(["--port", String(port), "--verbose"], String(a.home || accountHome(a)), "relay-" + port);
+          spawnWb(["--port", String(port), "--verbose"], String(a.home || accountHome(a)), "relay-" + port, false, true);
         }
         healed.push(a.id + ":" + port);
       } catch {}
