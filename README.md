@@ -51,6 +51,7 @@
   - 千问这一路靠社区插件 [magpie-plugin-qwenwork](https://github.com/harwinvoid/magpie-plugin-qwenwork)，本机在 `G:\麻雀\plugins\qwenwork`。装插件：`magpie plugin add G:\麻雀\plugins\qwenwork`，再 `magpie plugin login qwenwork` 走设备码授权；登录态写在 `~/.config/magpie/plugin-auth.json` 的 `qwenwork` 里。
   - 使用千问模型要让 **magpie 和 qwenwork 插件都开着**（网关 `http://127.0.0.1:3425/v1`）；关掉后登录态没人续，面板读不到额度，模型也调不了。
   - 面板读额度走 `https://gateway.qwenwork.cn/api/v1/adapter/user/account-context`。千问的签到接口目前 404，卡上会写「签到接口未开放」，要签到请到千问客户端里手动签。
+  - 千问卡上还有「做任务」按钮（走千问办公的任务中心）：按当前登录态读今日任务（上限/已做/剩余），把还能做的挑出来，**优先挑纯文字、一句话能交差的任务，要生成文件或调用工具的排后面**；模型优先用网关里标了免费的，没有免费的就挑倍率最便宜的，读不到清单就退回 `flash`。每个任务建一个千问会话、跑完删掉不累计；中途失败会把那个任务记下来跳过，继续下一个。运行中会显示当前在做哪个任务、用的什么模型。
 - **Qoder（Qoder CN）**：靠 [waygate-qoder](https://github.com/zhanghaojie513/waygate-qoder)（`npm i -g waygate-qoder`，命令 `qoc`）。`qoc login` 浏览器设备授权登录，凭证在 `~/.waygate/qoc/credential.json`；面板读 `openapi.qoder.com.cn` 的 `/sash/api/v2/me/usage` 和活动接口，模型清单优先用 `qoc models`（免费档目前解析出 0 个，面板会如实写出来）。签到活动现在免费账号领不到，会显示「当前没有可领取的活动」，需要 Pro 试用或付费订阅。
 - **MiniMax（MiniMax Code）**：靠 [waygate-mmcode](https://github.com/zhanghaojie513/waygate-mmcode)（`npm i -g waygate-mmcode`，命令 `mmcode`）。`mmcode login` 浏览器设备授权登录，凭证在 `~/.waygate/mmcode/credential.json`；面板读 `agent.minimax.cn` 的 `get_membership_info` 和 `credit/details`，模型清单来自 `mmcode models` + `model_display` 的可用状态。每日签到领积分（400，连签第 4、7 天各 1000），积分 30 天有效，只限 MiniMax Code 里用；免费积分目前能选 `MiniMax-M3`、`MiniMax-M3.1-Flash`，另外两个要订阅或买积分。**注意同一账号同时只有一个有效会话**：给 mmcode 用专用账号，别再用它登官方客户端，不然会被踢下线。
 
@@ -144,6 +145,7 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 - 合入朋友的 PR #1（SSSSmallSlimeSmile）：反代子进程改用 `detached: true` + `unref()` 启动（`windowsHide` 不变），插件 reload 不再把 8786/8377 带走，「聊到一半就中断」不再出现。`wb login` 仍走普通 spawn。本地实测 detached + windowsHide 不弹窗、conhost 数量不变。
 - 加上 0.1.16 的两处：MiniMax「签到（全部）」领完复核状态、失败写明原因；积分包区限高滚动，不再拖长卡片。
+- **千问办公「做任务」（0.1.16 里带的，之前漏写说明）**：千问卡上多了「做任务」按钮，读任务中心后优先做能写文字的任务（文件/工具类排后），模型优先免费、其次最便宜，建会话跑完即删。说明补在「其他平台」一节。
 
 ### 0.1.16
 
