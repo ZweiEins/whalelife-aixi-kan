@@ -100,6 +100,239 @@ async function qwenworkClaim() {
     return { ok: true, result: d.result || "UNKNOWN", rewardCredits: d.rewardCredits ?? null };
   } catch (e: any) { return { ok: false, error: "签到失败：" + String(e?.message || e) }; }
 }
+// ── 千问办公 每日任务（任务中心）─────────────────────────
+const QWENWORK_ORIGIN = "https://qwenwork.cn";
+const QWENWORK_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
+let qwenTaskRunning = false;
+let qwenTaskRun: any = null;
+let qwenTaskInvalidate: (() => void) | null = null;
+const qwenTaskSkip = new Set<string>();
+function qwenTaskHeaders(a: any, extra: any = {}) {
+  return {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "User-Agent": QWENWORK_WEB_UA,
+    Authorization: "Bearer " + a.access,
+    ...extra
+  };
+}
+async function qwenTaskFetch(path: string, opts: any = {}) {
+  const a = qwenworkAuth();
+  if (!a) throw new Error("没有千问登录态");
+  const res = await fetch(QWENWORK_ORIGIN + path, {
+    method: opts.method || "GET",
+    headers: qwenTaskHeaders(a, opts.headers || {}),
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    signal: AbortSignal.timeout(opts.timeout || 15000)
+  });
+  const text = await res.text();
+  let body: any = null;
+  try { body = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) {
+    const detail = body?.message || body?.code || text || "";
+    throw new Error("HTTP " + res.status + (detail ? " " + String(detail).slice(0, 120) : ""));
+  }
+  return body;
+}
+async function fetchQwenworkTaskCenter() {
+  if (!qwenworkAuth()) return { ok: false, error: "没有千问登录态" };
+  try {
+    const list = await qwenTaskFetch("/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true");
+    const tasks = Array.isArray(list?.tasks) ? list.tasks : [];
+    let limit: number | null = null;
+    let used: number | null = null;
+    try {
+      const rules = await qwenTaskFetch("/api/marketing/v1/campaigns/task-center/task-rules");
+      const rule = (Array.isArray(rules?.items) ? rules.items : []).find((r: any) => r && r.rule_type === "OFFICE_DAILY_PER_USER");
+      if (rule && rule.rule_id) {
+        const detail = await qwenTaskFetch("/api/marketing/v1/campaigns/task-center/task-rules/" + encodeURIComponent(rule.rule_id));
+        limit = Number.isFinite(Number(detail?.params?.limit)) ? Number(detail.params.limit) : null;
+        used = Number.isFinite(Number(detail?.progress?.used)) ? Number(detail.progress.used) : null;
+      }
+    } catch {}
+    const out = tasks.map((t: any) => ({
+      task_id: String(t.task_id || ""),
+      name: String(t.name || ""),
+      description: String(t.description || ""),
+      prompt: String(t.prompt || ""),
+      status: String(t.status || ""),
+      task_status: String(t.task_status || ""),
+      can_execute: !!t.can_execute,
+      sold_out: !!t.sold_out,
+      latest: String(t.latest_execution_status || ""),
+      points: (Array.isArray(t.benefits) ? t.benefits : []).filter((b: any) => b && b.benefit_type === "POINTS").reduce((s: number, b: any) => s + Number(b.quantity || 0), 0),
+      session_id: t.session_id || null,
+      allow_repeat: !!t.allow_repeat_execution
+    }));
+    const ready = out.filter((t: any) => t.can_execute && t.status !== "COMPLETED" && t.task_status === "ENABLED" && !t.sold_out).length;
+    return {
+      ok: true, at: Date.now(), limit, used,
+      remaining: limit != null && used != null ? Math.max(0, limit - used) : null,
+      ready, tasks: out
+    };
+  } catch (e: any) {
+    return { ok: false, error: "任务中心读取失败：" + String(e?.message || e), at: Date.now() };
+  }
+}
+async function qwenTaskPickModel() {
+  try {
+    const res = await fetch("http://127.0.0.1:3425/v1/models", { signal: AbortSignal.timeout(6000) });
+    if (res.ok) {
+      const body: any = await res.json();
+      const rows = (Array.isArray(body?.data) ? body.data : [])
+        .filter((m: any) => m && String(m.id || "").startsWith("qwenwork/"))
+        .map((m: any) => ({
+          mode: String(m.id).slice("qwenwork/".length),
+          free: m.free === true || Number(m.rate) === 0,
+          rate: Number.isFinite(Number(m.rate)) ? Number(m.rate) : null
+        }));
+      const freeOnes = rows.filter((r: any) => r.free).sort((a: any, b: any) => (a.rate ?? 0) - (b.rate ?? 0));
+      if (freeOnes.length) return { mode: freeOnes[0].mode, free: true, rate: freeOnes[0].rate ?? 0, note: "免费模型 " + freeOnes[0].mode };
+      const paid = rows.filter((r: any) => r.rate != null && r.rate > 0).sort((a: any, b: any) => a.rate - b.rate);
+      if (paid.length) return { mode: paid[0].mode, free: false, rate: paid[0].rate, note: "最便宜模型 " + paid[0].mode + "（倍率 " + paid[0].rate + "）" };
+    }
+  } catch {}
+  return { mode: "flash", free: true, rate: 0, note: "没读到模型清单，先用 flash" };
+}
+function qwenTaskPrompt(raw: string) {
+  let text = String(raw || "").trim();
+  const cut = text.indexOf("信息不足时");
+  if (cut >= 0) {
+    const end = text.indexOf("调整。", cut);
+    if (end > 0) text = (text.slice(0, cut) + text.slice(end + 3)).trim();
+  }
+  if (text.endsWith("：") || text.endsWith(":")) text = text.slice(0, -1);
+  text += "\n\n补充：文中【…】里的占位内容，请直接按合理常识补全成具体内容。只用文字在这次回复里直接把成品给出来，不要调用任何工具或技能、不要创建或生成文件、不要设待办或定时任务，也不要向我提问或等我补充。";
+  return text;
+}
+async function qwenTaskCreateSession(task: any, mode: string) {
+  const body = {
+    marketing_task_id: task.task_id,
+    marketing_prompt_source: "task",
+    marketing_task_name: task.name,
+    marketing_reward_points: String(task.points || 30),
+    initial_prompt: { text: qwenTaskPrompt(task.prompt || "") },
+    mode
+  };
+  return await qwenTaskFetch("/api/chat-sessions", { method: "POST", body, timeout: 30000 });
+}
+async function qwenTaskEventHint(sessionId: string) {
+  try {
+    const a = qwenworkAuth();
+    if (!a) return "";
+    const r = await fetch(QWENWORK_ORIGIN + "/api/chat-sessions/" + encodeURIComponent(sessionId) + "/events?limit=80", { headers: qwenTaskHeaders(a), signal: AbortSignal.timeout(10000) });
+    const text = await r.text();
+    const kinds = [...text.matchAll(/"sessionUpdate":"([a-z_]+)"/g)].map((m: any) => m[1]);
+    const titles = [...text.matchAll(/"title":"([^"]{1,40})"/g)].map((m: any) => m[1]);
+    return (kinds.slice(-6).join(",") + (titles.length ? " | " + titles.slice(-4).join(" / ") : "")).slice(0, 200);
+  } catch { return ""; }
+}
+async function qwenTaskWait(sessionId: string, taskId: string) {
+  const started = Date.now();
+  const maxMs = 15 * 60 * 1000;
+  while (Date.now() - started < maxMs) {
+    await sleep(4000);
+    let sess: any = null;
+    try { sess = await qwenTaskFetch("/api/chat-sessions/" + encodeURIComponent(sessionId), { timeout: 10000 }); }
+    catch (e: any) { return { ok: false, error: "会话读不到：" + String(e?.message || e) }; }
+    const st = String(sess?.session_status || "");
+    let task: any = null;
+    try { task = await qwenTaskFetch("/api/marketing/tasks/" + encodeURIComponent(taskId), { timeout: 10000 }); } catch {}
+    if (task && task.latest_execution_status === "COMPLETED" && task.status === "COMPLETED") return { ok: true };
+    if (st === "action_required") {
+      const hint = await qwenTaskEventHint(sessionId);
+      return { ok: false, needQuestion: true, error: "会话停下来问问题了" + (hint ? "（" + hint + "）" : "") };
+    }
+    if (st === "failed" || st === "error" || st === "terminated") return { ok: false, error: "会话失败：" + st };
+    if (st === "idle") {
+      // idle 只是这一轮回了话，等一会儿它可能又接着跑（比如写完文件还要收个尾）。
+      // 一直保持 idle 且任务 5 分钟不变完成，才算失败。
+      let resumed = false;
+      for (let i = 0; i < 100; i++) {
+        await sleep(3000);
+        try { task = await qwenTaskFetch("/api/marketing/tasks/" + encodeURIComponent(taskId), { timeout: 10000 }); } catch {}
+        if (task && task.latest_execution_status === "COMPLETED") return { ok: true };
+        let s2: any = null;
+        try { s2 = await qwenTaskFetch("/api/chat-sessions/" + encodeURIComponent(sessionId), { timeout: 10000 }); } catch {}
+        if (s2 && s2.session_status && s2.session_status !== "idle") { resumed = true; break; }
+      }
+      if (resumed) continue;
+      const hint = await qwenTaskEventHint(sessionId);
+      return { ok: false, error: "会话结束了但任务没完成（" + (task?.latest_execution_status || task?.status || "?") + "）" + (hint ? "（" + hint + "）" : "") };
+    }
+  }
+  return { ok: false, error: "超时（15 分钟）" };
+}
+async function qwenTaskDeleteSession(sessionId: string) {
+  try { await qwenTaskFetch("/api/chat-sessions/" + encodeURIComponent(sessionId), { method: "DELETE", timeout: 10000 }); return true; } catch { return false; }
+}
+async function runQwenTasks() {
+  if (qwenTaskRunning) return;
+  qwenTaskRunning = true;
+  const run: any = { running: true, startedAt: Date.now(), phase: "读取任务中心", results: [], done: 0, total: 0 };
+  qwenTaskRun = run;
+  try {
+    const center = await fetchQwenworkTaskCenter();
+    if (!center.ok) { run.phase = ""; run.error = center.error || "任务中心读不到"; return; }
+    run.limit = center.limit; run.used = center.used; run.remaining = center.remaining;
+    if (center.limit == null) { run.phase = ""; run.error = "没读到每日任务规则"; return; }
+    if (!center.remaining) { run.phase = ""; run.message = "今日任务已做完（" + center.used + "/" + center.limit + "）"; return; }
+    const pool = (center.tasks || []).filter((t: any) => t.can_execute && t.status !== "COMPLETED" && t.task_status === "ENABLED" && !t.sold_out && !qwenTaskSkip.has(t.task_id));
+    // 优先挑纯文本产出的任务（文档、表格、步骤、文案、手册、复盘、翻译、思维导图），
+    // 网页/音乐/定时/提醒/群聊这类要额外工具或后续确认的不先碰，跑稳了再说。
+    // 先挑纯文字、一句话就能交差的任务（快），要生成文件/用工具的排后面。
+    const fast = /话写得|步骤|复盘|翻译|学明白|会议|避坑手册|查清楚/;
+    const slow = /网页|音乐|资讯|提醒|定时|群|自动|看板|图片|对话|电话|文档|表格|PDF|文件|数据|思维导图|提示|清单/;
+    const rank = (t: any) => (fast.test(t.name) && !slow.test(t.name) ? 0 : 1);
+    pool.sort((a: any, b: any) => rank(a) - rank(b));
+    run.total = Math.min(pool.length, center.remaining);
+    if (!run.total) { run.phase = ""; run.error = "没有可执行的任务"; return; }
+    run.phase = "准备跑 " + run.total + " 个任务";
+    for (let i = 0; i < run.total; i++) {
+      const t = pool[i];
+      run.current = t.name;
+      run.taskId = t.task_id;
+      run.phase = "做「" + t.name + "」";
+      const pick = await qwenTaskPickModel();
+      run.model = pick.mode;
+      run.modelNote = pick.note;
+      let sess: any = null;
+      try { sess = await qwenTaskCreateSession(t, pick.mode); }
+      catch (e: any) {
+        if (pick.mode !== "flash") {
+          try { sess = await qwenTaskCreateSession(t, "flash"); run.model = "flash"; run.modelNote = "换回 flash 重试"; }
+          catch (e2: any) { run.error = "建会话失败：" + String(e2?.message || e2); }
+        } else run.error = "建会话失败：" + String(e?.message || e);
+      }
+      if (!sess || !sess.id) { run.results.push({ ok: false, name: t.name, error: run.error || "建会话失败" }); break; }
+      run.sessionId = sess.id;
+      run.phase = "「" + t.name + "」跑着（" + run.model + "）";
+      const w = await qwenTaskWait(sess.id, t.task_id);
+      await qwenTaskDeleteSession(sess.id);
+      run.sessionId = "";
+      if (w.ok) {
+        run.done += 1;
+        run.results.push({ ok: true, name: t.name, points: t.points, model: run.model });
+        run.message = "「" + t.name + "」完成，+" + (t.points || 0) + " 分";
+      } else {
+        run.results.push({ ok: false, name: t.name, error: w.error });
+        run.error = "「" + t.name + "」" + w.error;
+        run.phase = "";
+        qwenTaskSkip.add(t.task_id);
+        break;
+      }
+    }
+  } catch (e: any) {
+    run.error = "任务出了点问题：" + String(e?.message || e);
+  } finally {
+    run.running = false;
+    run.finishedAt = Date.now();
+    run.phase = "";
+    qwenTaskRunning = false;
+    qwenTaskRun = run;
+    if (qwenTaskInvalidate) qwenTaskInvalidate();
+  }
+}
 const QODER_AUTH_FILE = join(homedir(), ".waygate", "qoc", "credential.json");
 const QODER_OPENAPI = "https://openapi.qoder.com.cn";
 const MMCODE_AUTH_FILE = join(homedir(), ".waygate", "mmcode", "credential.json");
@@ -288,6 +521,7 @@ async function minimaxCheckinStatus() {
   const claimed = !!(today && today.status === 3);
   return { ok: true, todayChecked: claimed, status: today ? (today.status === 3 ? "claimed" : today.status === 2 ? "claimable" : "unavailable") : "unknown", points: today?.points ?? null, bonus: today?.bonus_points ?? null };
 }
+
 async function minimaxClaim() {
   if (!mmcodeAuth()) return { ok: false, error: "没有 MiniMax 登录态" };
   const st: any = await minimaxCheckinStatus();
@@ -295,6 +529,8 @@ async function minimaxClaim() {
   const r: any = await minimaxFetch("/minimax-cloud/api/v1/signin/claim?timezone_id=Asia/Shanghai", { method: "POST", body: "{}" });
   if (!r.ok) return { ok: false, error: r.error };
   const d = r.body?.data || {};
+  const after = await minimaxCheckinStatus();
+  if (after.ok && !after.todayChecked) return { ok: false, error: "信号说是可以领，但服务器那边还是未签" };
   return { ok: true, result: "CLAIMED", rewardCredits: d.points ?? null, streak: d.day_no ?? null, message: "签到成功 +" + (d.points ?? "?") + " 积分" };
 }
 // ── 其他平台（千问办公 / Qoder / MiniMax）在 账号、模型、消耗 三页的只读数据 ──
@@ -1867,7 +2103,9 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
 .muted{color:var(--muted);font-size:12px}
 .spark{margin:10px 0 4px;color:var(--accent)}
 .spark svg{display:block;width:100%;height:44px}
-.pkgs{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:8px;margin-top:12px}
+.pkgs{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px;margin-top:10px;max-height:120px;overflow:auto;padding-right:2px}
+.pkgs::-webkit-scrollbar{width:6px}
+.pkgs::-webkit-scrollbar-thumb{background:var(--line);border-radius:999px}
 .pkg{background:var(--soft);border:1px solid transparent;border-radius:8px;padding:7px 9px;min-width:0}
 .pkg.soon{border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
 .pkg .r1{display:flex;align-items:flex-start;gap:6px}
@@ -2050,9 +2288,10 @@ function platformCard(o) {
     + '<div class="big">' + esc(o.remaining) + '<small>可用积分</small></div>'
     + (o.lines || []).filter(Boolean).map((l) => '<div class="muted" style="margin-top:2px">' + l + '</div>').join('')
     + (pkgs ? '<div class="pkgs">' + pkgs + '</div>' : '')
+    + (o.foot || '')
     + '</div>';
 }
-function qwenworkHtml(q){
+function qwenworkHtml(q, tk, run){
   if (!q) return '';
   if (!q.ok) return '<div class="card low"><div class="head"><span class="name">千问办公</span><span class="sub">QwenWork</span></div><div class="err">' + esc(q.error || '读不到') + '</div></div>';
   const ci = q.checkin || {};
@@ -2064,17 +2303,28 @@ function qwenworkHtml(q){
   const packages = q.remaining != null ? [{
     name: (q.plan || '千问办公') + ' 积分包', remain: qw, share: 1, expireAt: refresh, daysLeft: q.refreshAt ? Math.max(0, Math.ceil((new Date(q.refreshAt).getTime() - Date.now()) / 86400000)) : null
   }] : [];
+  const useTask = tk && tk.ok && tk.limit != null;
+  const line = useTask
+    ? '每日任务：已做 ' + tk.used + '/' + tk.limit + (tk.remaining > 0 ? '，还可做 ' + tk.remaining + ' 个' : ' · 今日已做完')
+    : (tk && tk.error ? '每日任务：' + esc(tk.error) : '每日任务：读不到');
+  const running = !!(run && run.running);
+  const stampText = running ? (run.phase || '任务进行中') : (run && run.message ? run.message : (run && run.error ? run.error : ''));
+  const foot = '<div class="rowbtns">'
+    + '<button data-qw-task="1"' + (running || !useTask ? ' disabled' : '') + '>做任务</button>'
+    + '<span id="qwTaskStamp" class="stamp">' + esc(stampText) + '</span>'
+    + '</div>';
   return platformCard({
     name: '千问办公', sub: (q.plan || 'QwenWork') + (q.user ? ' · ' + q.user : ''),
     remaining: qw, low: q.remaining != null && q.remaining <= 0,
-    pill: st, pillOn: !!(ci.ok && ci.todayChecked),
+    pill: useTask ? ('任务 ' + tk.used + '/' + tk.limit) : st, pillOn: useTask ? (tk.remaining <= 0) : !!(ci.ok && ci.todayChecked),
     lines: [
       tokExp ? '令牌到期：' + esc(tokExp) + (tokHours != null ? '（剩 ' + tokHours + ' 小时）' : '') + ' · ' + (q.canRefresh ? '有刷新令牌，自动续期' : '没有刷新令牌，过期要重登') : '',
+      line,
       '签到：' + esc(st) + (ci.ok && ci.rewardCredits != null ? ' · 今日 ' + ci.rewardCredits + ' 分' : '') + (ci.ok && ci.streak != null ? ' · 连续 ' + ci.streak + ' 天' : '')
     ],
     packages,
     emptyPkgs: '千问这边没有积分包明细，只有总余额。',
-    btnId: 'qwCheckin', btnText: '千问签到', stampId: 'qwStamp'
+    foot
   });
 }
 function qoderHtml(q){
@@ -2164,7 +2414,7 @@ function paint(j){
     wfx.textContent = 'WL 补丁：core ' + mark(wf.core) + ' · 鱼塘 ' + mark(wf.pond) + '（' + new Date(wf.at).toLocaleTimeString() + ' 核对）';
   }
   document.getElementById('summary').innerHTML = summaryHtml(j.summary);
-  document.getElementById('platforms').innerHTML = [qwenworkHtml(j.qwenwork), qoderHtml(j.qoder), minimaxHtml(j.minimax)].filter(Boolean).join('');
+  document.getElementById('platforms').innerHTML = [qwenworkHtml(j.qwenwork, j.qwenworkTask, j.qwenTaskRun), qoderHtml(j.qoder), minimaxHtml(j.minimax)].filter(Boolean).join('');
   const lowOnes = (j.accounts || []).filter((a) => a.loggedIn && typeof a.total === 'number' && a.total < j.lowThreshold);
   const offline = (j.accounts || []).filter((a) => a.loggedIn && !a.relayOnline);
   const notes = [];
@@ -2222,8 +2472,9 @@ document.getElementById('checkin').onclick = async () => {
       if (r.skipped) return who + ' 跳过（' + r.skipped + '）';
       if (r.status === 'unavailable') return who + ' 签到接口未开放';
       if (r.ok && (r.result === 'NONE' || r.result === 'none')) return who + ' 没活动可领';
+      if (r.ok && r.result === 'ALREADY_CLAIMED') return who + ' 今天已签过';
       const got = (r.status && r.status.todayCredit ? ' +' + r.status.todayCredit : '') || (r.rewardCredits != null ? ' +' + r.rewardCredits : '');
-      return who + (r.ok ? ' 已签' + got : ' 失败');
+      return who + (r.ok ? ' 已签' + got : ' 失败' + (r.error ? '：' + r.error : ''));
     });
     document.getElementById('stamp').textContent = bits.length ? bits.join('；') : (j.ok ? '签到完成' : ('签到失败：' + (j.error || j.code)));
     load(true);
@@ -2231,6 +2482,37 @@ document.getElementById('checkin').onclick = async () => {
     document.getElementById('stamp').textContent = '签到失败：' + e.message;
   } finally { btn.disabled = false; btn.textContent = old; }
 };
+let qwTaskTimer = null;
+document.getElementById('platforms').addEventListener('click', async (ev) => {
+  const b = ev.target.closest('[data-qw-task]');
+  if (!b) return;
+  const setStamp = (t) => { const el = document.getElementById('qwTaskStamp'); if (el) el.textContent = t; };
+  b.disabled = true;
+  setStamp('正在开始…');
+  try {
+    const r = await postJson('/plugins/buddy-credits/qwenwork-task', {});
+    if (r.done) { setStamp(r.message || '今日任务已做完'); load(true); return; }
+    setStamp('任务已开始…');
+    if (qwTaskTimer) clearInterval(qwTaskTimer);
+    qwTaskTimer = setInterval(async () => {
+      try {
+        const s = await postJson('/plugins/buddy-credits/qwenwork-task-status', {});
+        const run = s.run || {};
+        const el = document.getElementById('qwTaskStamp');
+        if (run.running) {
+          if (el) el.textContent = (run.phase || '任务进行中') + (run.total ? '（' + run.done + '/' + run.total + '）' : '');
+        } else {
+          clearInterval(qwTaskTimer); qwTaskTimer = null;
+          if (el) el.textContent = run.message || run.error || '完成';
+          load(true);
+        }
+      } catch (e) {}
+    }, 3000);
+  } catch (e) {
+    setStamp(e.message || '启动失败');
+    b.disabled = false;
+  }
+});
 const armTimers = new WeakMap();
 function disarm(btn){
   const t = armTimers.get(btn);
@@ -2703,15 +2985,16 @@ export async function apply(ctx: any) {
   setTimeout(() => { checkWlFixes().catch(() => {}); }, 8000);
   setInterval(() => { checkWlFixes().catch(() => {}); }, 30 * 60 * 1000);
   let cache: any = null;
+  qwenTaskInvalidate = () => { cache = null; };
   const getState = async (force = false) => {
     // 反代在不在线随时会变（手动起停、reload 后自愈），不跟着积分一起缓存 60 秒
     if (cache) await Promise.all(cache.accounts.map(async (a: any) => { if (a.loggedIn) a.relayOnline = await probePort(a.port); }));
-    if (!force && cache && Date.now() - cache.at < 60000) return cache;
+    if (!force && cache && Date.now() - cache.at < 60000) return { ...cache, qwenTaskRun };
     const accounts = await Promise.all(loadAccounts().map((a, i) => fetchAccount(a, i)));
     const history = recordSamples(accounts);
     const checkin = await readCheckin(force);
-    const [qwenwork, qwenworkCheckin, qoder, qoderCheckin, minimax, minimaxCheckin] = await Promise.all([
-      fetchQwenworkCredits(), qwenworkCheckinStatus(),
+    const [qwenwork, qwenworkCheckin, qwenworkTask, qoder, qoderCheckin, minimax, minimaxCheckin] = await Promise.all([
+      fetchQwenworkCredits(), qwenworkCheckinStatus(), fetchQwenworkTaskCenter(),
       fetchQoderCredits(), qoderCheckinStatus(),
       fetchMinimaxCredits(), minimaxCheckinStatus()
     ]);
@@ -2731,10 +3014,10 @@ export async function apply(ctx: any) {
     summary.platforms = platformCredits;
     summary.platformTotal = round2(platformCredits.reduce((s, p) => s + p.remaining, 0));
     summary.grandTotal = round2((Number(summary.total) || 0) + summary.platformTotal);
-    cache = { at: now, lowThreshold: threshold, checkin, usage, summary, accounts, qwenwork, qoder, minimax,
+    cache = { at: now, lowThreshold: threshold, checkin, usage, summary, accounts, qwenwork, qwenworkTask, qoder, minimax,
       autoCheckin: { ...autoCheckinCfg(), last: autoCheckinLast() },
       wlFix: readJson(WLFIX_FILE, null) || null };
-    return cache;
+    return { ...cache, qwenTaskRun };
   };
   const readBody = async (req: any) => {
     let raw = "";
@@ -3052,6 +3335,30 @@ export async function apply(ctx: any) {
       json(res, 200, result);
     } catch (e: any) {
       json(res, 500, { ok: false, error: e?.message || "千问签到失败" });
+    }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/qwenwork-task", async (req: any, res: any) => {
+    try {
+      await readBody(req);
+      if (qwenTaskRunning) return json(res, 200, { ok: false, error: "任务正在跑，别急", run: qwenTaskRun });
+      const r = await fetchQwenworkTaskCenter();
+      if (!r.ok) return json(res, 200, { ok: false, error: r.error || "任务中心读不到", run: qwenTaskRun });
+      if (r.remaining == null) return json(res, 200, { ok: false, error: "没读到每日任务规则", run: qwenTaskRun });
+      if (!r.remaining) return json(res, 200, { ok: true, done: true, message: "今日任务已做完（" + r.used + "/" + r.limit + "）", run: qwenTaskRun });
+      runQwenTasks().catch(() => {});
+      json(res, 200, { ok: true, started: true, run: qwenTaskRun });
+    } catch (e: any) {
+      json(res, 500, { ok: false, error: e?.message || "启动任务失败" });
+    }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/qwenwork-task-status", async (req: any, res: any) => {
+    try {
+      await readBody(req);
+      json(res, 200, { ok: true, run: qwenTaskRun });
+    } catch (e: any) {
+      json(res, 500, { ok: false, error: e?.message || "读任务状态失败" });
     }
   });
 
