@@ -95,7 +95,7 @@
 - `POST /plugins/buddy-credits/account-remove`，body `{"id": "wb3", "confirm": true}`：停掉该号反代 → 删 `~/.waygateN` 整个目录 → 清 config/history/checkin/relay/login 里的记录。**不带 confirm 一律不删**；号 1、主目录外的路径、目录名不合 `.waygate2–9` 的都拒绝。
 - `POST /plugins/buddy-credits/auto-checkin`，body `{"enabled": true, "time": "08:00"}`：存定时签到的开关与时间（时间格式不对回 400），返回 `{ ok, autoCheckin: { enabled, time, last } }`。
 - `POST /plugins/buddy-credits/usage`：返回 `{ at, ttlMs, accounts: [{ id, label, kind, ok, error, nickname, uid, today: { credit, requests }, week: { credit, requests }, days: [{ date, credit, requests }], byModel: [{ model, credit, requests }], at }] }`（days 是最近 7 天，从今天往前排）。body `{"force": true}` 忽略缓存。失败的单号 `ok: false` 并带 `error`，不影响其他号。
-- `state` 里多了 `autoCheckin: { enabled, time, last: { day, at, ok, text } }` 和 `wlFix: { at, wl, core, pond, changed, error }`。
+- `state` 里多了 `autoCheckin: { enabled, time, last: { day, at, ok, text } }`（0.1.18 起不再有 `wlFix`，插件也不自动改写宿主文件）。
 - 页面：`/plugins/buddy-credits/`（导航名 WorkBuddy）。
 - 工具：`workbuddy_credits`（参数 `force: boolean`，只读）。
 
@@ -130,9 +130,13 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 - 凭证文件只在本机被读取，插件不会把凭证或积分数据发到别的地方（除了这个官方接口本身）。
 - 查询的是你自己的登录态，请只在自己的机器上部署。
 
-## 本机 WL 侧补丁
+## 免责声明
 
-`apply-wl-fixes.mjs` 给 WhaleLife 本体打两处补丁（幂等、先备份、`--dry-run` 只看不改、`--only core|pond` 只打一处）：
+本插件通过本地反代和第三方平台（WorkBuddy、千问办公、Qoder、MiniMax 等）的登录态工作，用的不是各家的官方公开 API，随时可能因为上游改接口或风控而失效。它仅供个人学习、自用和体验，请遵守各平台的用户条款，由此产生的账号限流、封禁或数据变化，作者不承担责任。插件按原样提供，不保证任何功能的可用性和持续性；使用前请自行评估风险。
+
+## 本机 WL 侧补丁（可选，手动）
+
+`apply-wl-fixes.mjs` 是**手动**工具，插件启用和运行时不会自动调用它，也不会改写 WhaleLife 的宿主或任何其他插件的文件。需要的人自己跑（幂等、先备份、`--dry-run` 只看不改、`--only core|pond` 只打一处）：
 
 - `core/model-response-error.ts`：反代流式返回的空串 `finish_reason` 也按 `missing` 处理，否则带工具的请求会整批被拒（日志「工具调用不完整或结束状态异常」）。
 - `plugins/pond-letter/main.js`：鱼塘唤醒失败从固定 1 秒重试改成指数退避（1s 起翻倍，上限 30 分钟），成功一次清零。`main.js` 是构建产物，插件更新会覆盖这两行，到时重跑脚本。
@@ -140,6 +144,12 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 定位顺序是 `<WL>/core` → 更新器里 `active` 的版本 → 最新发布目录，先认正在跑的工作区；作者原版在本机 `state.json` 的 `active` 为 `null` 时会去改没在用的 `releases/0.1.6`。
 
 ## 更新
+
+### 0.1.18
+
+- **不再自动改写宿主和其他插件**：去掉插件加载时和每 30 分钟对 `apply-wl-fixes.mjs` 的自动调用，页面上的「WL 补丁」状态条一并去掉。`apply-wl-fixes.mjs` 保留为手动工具，README 里写明了用法。
+- **MiniMax 登录态自动续期**：MiniMax Code 的 access token 快过期（2 分钟内）或被拒（401/403）时，用 refresh_token 换新的并写回 `~/.waygate/mmcode/credential.json`，不用再手动跑 `mmcode login`。
+- **MiniMax 签到不再误报**：claim 返回 `claim_result=1` 或拿到积分就记成功，状态接口滞后不再报「服务器那边还是未签」。
 
 ### 0.1.17
 
@@ -164,7 +174,7 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 - **定时签到**：积分页顶栏下面多一行「自动签到 + 时间」，存进 `data/config.json` 的 `autoCheckin`（默认开、08:00）。插件每分钟看一眼，到点且今天没签过就跑一遍所有带凭证的号；缓存里今天都显示已签时记「跳过」而不重复请求；失败隔 30 分钟再试。上次结果（日期 + 每号结果）存在 `data/checkin.json` 的 `auto`，页面直接显示。
 - **「消耗」页签**：按天、按模型的积分消耗。上游 `/billing/meter/get-user-request-usage`（国内 `copilot.tencent.com`、国际 `www.workbuddy.ai` 同一条路径，作者 0.3.0 的写法少了这个前缀会 404）。翻 7 天、每页 500；卡片给今日/近 7 天的分数与次数、7 天柱状图、每个模型的分数与次数；缓存 `data/usage.json` 2 分钟，`force` 才重查。
-- **WL 两处补丁改成幂等的**：`apply-wl-fixes.mjs` 加 `--json`（静音，末尾一行 `###{wl,core,pond,changed}`），插件加载 8 秒后自动跑一次并把结果存 `data/wlfix.json`，页面顶栏显示「WL 补丁：core ✓ · 鱼塘 ✓」，`core`/`pond` 任何一处对不上就在红条里提示；每 30 分钟复查一次——鱼塘 `main.js` 是构建产物，插件更新冲掉后会被自动补回来。
+- **WL 两处补丁改成幂等的**（0.1.18 起不再自动运行，`apply-wl-fixes.mjs` 只作手动工具）：`apply-wl-fixes.mjs` 加 `--json`（静音，末尾一行 `###{wl,core,pond,changed}`），插件加载 8 秒后自动跑一次并把结果存 `data/wlfix.json`，页面顶栏显示「WL 补丁：core ✓ · 鱼塘 ✓」，`core`/`pond` 任何一处对不上就在红条里提示；每 30 分钟复查一次——鱼塘 `main.js` 是构建产物，插件更新冲掉后会被自动补回来。
 - `setup.mjs` 装插件改成**整目录复制**（index.ts、plugin.yaml、README.md、intl/、tools/ …，跳过 `data`/`.git`/`node_modules`）。以前只拷三个文件，0.1.11 起的 `intl/wb-proxy.mjs` 会被漏掉，装完国际版就找不到脚本。
 - `tools/new-features-test.mjs`（17 项，含真打 7 天用量）与 `tools/ui-failure-test.mjs`（18 项：接口 500 / 断网 / 垃圾 JSON / 空对象 / 缺字段卡片 / 按钮失败恢复 / 全程无 JS 异常）。
 - `tools/pack.mjs`：打 release 包和对比 0.3.0 的 PR 补丁包（diff -u，文件对文件）。

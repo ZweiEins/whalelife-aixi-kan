@@ -448,16 +448,74 @@ function mmcodeAuth() {
     return c;
   } catch { return null; }
 }
+
+/** MiniMax Code OAuth：和 waygate-mmcode 同一个公开 client。access 过期前 2 分钟(或已被拒)就拿 refresh_token 换新的，refresh 是一次性的，换完必须写回 credential.json。 */
+const MMCODE_TOKEN_URL = "https://account.minimax.cn/oauth2/token";
+const MMCODE_REFRESH_MARGIN_MS = 120_000;
+let mmcodeRefreshInFlight: Promise<any> | null = null;
+async function mmcodeRefreshToken() {
+  if (mmcodeRefreshInFlight) return mmcodeRefreshInFlight;
+  mmcodeRefreshInFlight = (async () => {
+    const a = mmcodeAuth();
+    if (!a) return { ok: false, error: "没找到 MiniMax Code 登录态（~/.waygate/mmcode）" };
+    if (!String(a.refreshToken || "").startsWith("mmort_")) {
+      return { ok: false, error: "MiniMax 没有可用的 refresh token，重新跑一次 mmcode login" };
+    }
+    try {
+      const form = new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: String(a.refreshToken),
+        client_id: "mcode-public",
+        scope: "agent.default",
+        audience: "agent-backend",
+      });
+      const res = await fetch(MMCODE_TOKEN_URL, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+        signal: AbortSignal.timeout(20000),
+      });
+      const raw = await res.text().catch(() => "");
+      let grant: any = null;
+      try { grant = raw ? JSON.parse(raw) : null; } catch { grant = null; }
+      if (!res.ok || !grant || typeof grant.access_token !== "string") {
+        return { ok: false, error: "MiniMax 刷新令牌失败（HTTP " + res.status + "）：" + raw.slice(0, 160) + "；重新跑一次 mmcode login" };
+      }
+      const expiresIn = Number(grant.expires_in);
+      const next: any = {
+        ...a,
+        accessToken: grant.access_token,
+      };
+      if (Number.isFinite(expiresIn) && expiresIn > 0) next.expiresAt = Date.now() + expiresIn * 1000;
+      if (typeof grant.refresh_token === "string" && grant.refresh_token.startsWith("mmort_")) next.refreshToken = grant.refresh_token;
+      writeFileSync(MMCODE_AUTH_FILE, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+      return { ok: true };
+    } catch (e: any) {
+      return { ok: false, error: "MiniMax 刷新令牌连不上：" + String(e?.message || e) };
+    } finally {
+      mmcodeRefreshInFlight = null;
+    }
+  })();
+  return mmcodeRefreshInFlight;
+}
+
 async function minimaxFetch(path: string, opts: any = {}) {
-  const a = mmcodeAuth();
+  let a = mmcodeAuth();
   if (!a) return { ok: false, error: "没找到 MiniMax Code 登录态（~/.waygate/mmcode）" };
-  if (a.expiresAt && Number(a.expiresAt) < Date.now()) return { ok: false, error: "MiniMax 登录态过期，重新跑一次 mmcode login" };
-  try {
+  let refreshed = false;
+  if (a.expiresAt && Number(a.expiresAt) - Date.now() < MMCODE_REFRESH_MARGIN_MS) {
+    const rr = await mmcodeRefreshToken();
+    if (!rr.ok) return rr;
+    a = mmcodeAuth();
+    refreshed = true;
+    if (!a) return { ok: false, error: "刷新后读不到 MiniMax 登录态" };
+  }
+  const doFetch = async (token: string) => {
     const res = await fetch(MMCODE_API + path, {
       ...opts,
       headers: {
         Accept: "application/json",
-        Authorization: "Bearer " + a.accessToken,
+        Authorization: "Bearer " + token,
         ...(opts.method === "POST" ? { "Content-Type": "application/json" } : {}),
         ...(opts.headers || {})
       },
@@ -466,6 +524,17 @@ async function minimaxFetch(path: string, opts: any = {}) {
     const text = await res.text();
     let body: any = null;
     try { body = text ? JSON.parse(text) : null; } catch { body = null; }
+    return { res, body };
+  };
+  try {
+    let { res, body } = await doFetch(a.accessToken);
+    if ((res.status === 401 || res.status === 403) && !refreshed) {
+      const rr = await mmcodeRefreshToken();
+      if (!rr.ok) return rr;
+      a = mmcodeAuth();
+      if (!a) return { ok: false, error: "刷新后读不到 MiniMax 登录态" };
+      ({ res, body } = await doFetch(a.accessToken));
+    }
     if (res.status === 401 || res.status === 403) return { ok: false, error: "MiniMax 登录态过期，重新跑一次 mmcode login" };
     if (!res.ok) return { ok: false, error: "MiniMax 接口 HTTP " + res.status };
     const code = body?.base_resp?.status_code;
@@ -529,8 +598,11 @@ async function minimaxClaim() {
   const r: any = await minimaxFetch("/minimax-cloud/api/v1/signin/claim?timezone_id=Asia/Shanghai", { method: "POST", body: "{}" });
   if (!r.ok) return { ok: false, error: r.error };
   const d = r.body?.data || {};
-  const after = await minimaxCheckinStatus();
-  if (after.ok && !after.todayChecked) return { ok: false, error: "信号说是可以领，但服务器那边还是未签" };
+  // claim 成功但 status 可能滞后（之前误报“服务器还是未签”）：claim_result=1 且拿到 points 就当成功；status 只是补偿核对。
+  const claimOk = d.claim_result === 1 || Number(d.points) > 0;
+  let after: any = null;
+  if (!claimOk) after = await minimaxCheckinStatus();
+  if (!claimOk && after && after.ok && !after.todayChecked) return { ok: false, error: "信号说是可以领，但服务器那边还是未签" };
   return { ok: true, result: "CLAIMED", rewardCredits: d.points ?? null, streak: d.day_no ?? null, message: "签到成功 +" + (d.points ?? "?") + " 积分" };
 }
 // ── 其他平台（千问办公 / Qoder / MiniMax）在 账号、模型、消耗 三页的只读数据 ──
@@ -733,7 +805,6 @@ const INTL_PROXY_SCRIPT = join(HERE, "intl", "wb-proxy.mjs");
 const MODELS_TTL = 10 * 60 * 1000;
 const USAGE_FILE = join(DATA, "usage.json");
 const USAGE_TTL = 120000; // 消耗明细缓存 2 分钟（要翻 7 天的账，不便宜）
-const WLFIX_FILE = join(DATA, "wlfix.json");
 
 function readJson(path: string, fallback: any) {
   try {
@@ -2024,23 +2095,6 @@ async function usageOverview(force = false) {
   return { at: Date.now(), ttlMs: USAGE_TTL, accounts: out, platforms: await platformUsage() };
 }
 
-// ── WL 两处补丁的幂等核对（插件加载时跑一次，缺了就补上）──
-function checkWlFixes() {
-  return new Promise<any>((resolve) => {
-    execFile(process.execPath, [join(HERE, "apply-wl-fixes.mjs"), "--json"], { windowsHide: true, timeout: 30000, maxBuffer: 1024 * 1024 }, (error: any, stdout: string, stderr: string) => {
-      let j: any = null;
-      for (const line of String(stdout || "").split(/\r?\n/)) {
-        if (line.startsWith("###")) { try { j = JSON.parse(line.slice(3)); } catch {} }
-      }
-      const snap = j
-        ? { at: Date.now(), wl: j.wl || "", core: j.core || "?", pond: j.pond || "?", changed: !!j.changed, error: "" }
-        : { at: Date.now(), wl: "", core: "?", pond: "?", changed: false, error: String(stderr || error?.message || "核对失败").slice(0, 200) };
-      writeJson(WLFIX_FILE, snap);
-      resolve(snap);
-    });
-  });
-}
-
 function renderPage() {
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2162,7 +2216,6 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
   <span class="thr"><label><input type="checkbox" id="autoOn"> 自动签到</label> 每天 <input id="autoTime" type="time" step="60" style="width:96px"> <button id="autoSave">存</button></span>
   <span id="autoStamp" class="stamp"></span>
   <span class="grow"></span>
-  <span id="wlfix" class="stamp"></span>
 </div>
 <div id="banner" class="banner"></div>
 <div id="summary" class="summary"></div>
@@ -2407,14 +2460,6 @@ function paint(j){
   document.getElementById('autoStamp').textContent = al
     ? ('上次自动签到 ' + al.day + ' ' + new Date(al.at).toLocaleTimeString() + '：' + (al.text || (al.ok ? '完成' : '失败')))
     : (ac.enabled === false ? '自动签到关着' : '今天还没到点 / 还没跑过');
-  const wf = j.wlFix;
-  const wfx = document.getElementById('wlfix');
-  if (!wf) wfx.textContent = '';
-  else if (wf.error) wfx.textContent = 'WL 补丁：核对失败（' + wf.error + '）';
-  else {
-    const mark = (v) => (v === 'already' || v === 'patched' ? '✓' : '✗ ' + v);
-    wfx.textContent = 'WL 补丁：core ' + mark(wf.core) + ' · 鱼塘 ' + mark(wf.pond) + '（' + new Date(wf.at).toLocaleTimeString() + ' 核对）';
-  }
   document.getElementById('summary').innerHTML = summaryHtml(j.summary);
   document.getElementById('platforms').innerHTML = [qwenworkHtml(j.qwenwork, j.qwenworkTask, j.qwenTaskRun), qoderHtml(j.qoder), minimaxHtml(j.minimax)].filter(Boolean).join('');
   const lowOnes = (j.accounts || []).filter((a) => a.loggedIn && typeof a.total === 'number' && a.total < j.lowThreshold);
@@ -2424,13 +2469,6 @@ function paint(j){
   if (offline.length) notes.push(offline.map((a) => (a.nickname || a.label) + ' 的反代 ' + a.port + ' 没在跑，WL 调模型会失败').join('；') + '。');
   const ghosts = (j.accounts || []).filter((a) => !a.loggedIn);
   if (ghosts.length) notes.push(ghosts.map((a) => a.label).join('、') + ' 还没登录（去「账号」页点「登录」）。');
-  const wf2 = j.wlFix;
-  if (wf2 && !wf2.error) {
-    const bad = [];
-    if (wf2.core !== 'already' && wf2.core !== 'patched') bad.push('core(' + wf2.core + ')');
-    if (wf2.pond !== 'already' && wf2.pond !== 'patched') bad.push('鱼塘(' + wf2.pond + ')');
-    if (bad.length) notes.push('WL 补丁没打上：' + bad.join('、') + ' —— 跑一次 node apply-wl-fixes.mjs 看看。');
-  }
   const banner = document.getElementById('banner');
   if (notes.length) {
     banner.style.display = 'block';
@@ -2983,9 +3021,6 @@ export async function apply(ctx: any) {
   // 定时签到：每分钟看一眼，到点且今天没签过就跑一遍
   setTimeout(() => { maybeAutoCheckin().catch(() => {}); }, 12000);
   setInterval(() => { maybeAutoCheckin().catch(() => {}); }, 60000);
-  // WL 两处补丁：幂等，缺了就补回来（鱼塘 main.js 是构建产物，会被插件更新冲掉）
-  setTimeout(() => { checkWlFixes().catch(() => {}); }, 8000);
-  setInterval(() => { checkWlFixes().catch(() => {}); }, 30 * 60 * 1000);
   let cache: any = null;
   qwenTaskInvalidate = () => { cache = null; };
   const getState = async (force = false) => {
@@ -3017,8 +3052,7 @@ export async function apply(ctx: any) {
     summary.platformTotal = round2(platformCredits.reduce((s, p) => s + p.remaining, 0));
     summary.grandTotal = round2((Number(summary.total) || 0) + summary.platformTotal);
     cache = { at: now, lowThreshold: threshold, checkin, usage, summary, accounts, qwenwork, qwenworkTask, qoder, minimax,
-      autoCheckin: { ...autoCheckinCfg(), last: autoCheckinLast() },
-      wlFix: readJson(WLFIX_FILE, null) || null };
+      autoCheckin: { ...autoCheckinCfg(), last: autoCheckinLast() } };
     return { ...cache, qwenTaskRun };
   };
   const readBody = async (req: any) => {

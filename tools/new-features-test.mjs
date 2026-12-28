@@ -30,7 +30,7 @@ let html = "";
 await pages["/plugins/buddy-credits/"]({}, { writeHead() {}, end(s) { html += s; } });
 ok("页面有消耗页签", html.includes('data-tab="usage"'));
 ok("页面有 autoOn/autoTime", html.includes('id="autoOn"') && html.includes('id="autoTime"'));
-ok("页面有 wlfix 行", html.includes('id="wlfix"'));
+ok("页面不再有自动补丁的 wlfix 行", !html.includes('id="wlfix"'));
 
 // 2. state 带 autoCheckin / wlFix
 const st = await call("/plugins/buddy-credits/state", {});
@@ -63,12 +63,10 @@ const t1 = Date.now();
 const u2 = await call("/plugins/buddy-credits/usage", {});
 ok("usage 第二次走缓存", Date.now() - t1 < 1500, `${Date.now() - t1}ms`);
 
-// 5. 补丁状态（插件加载 8 秒后才核对，等它跑完再看）
+// 5. 不再有自动补丁状态
 await new Promise((r) => setTimeout(r, 9000));
 const st2 = await call("/plugins/buddy-credits/state", {});
-ok("补丁状态已写入", !!st2.j?.wlFix, JSON.stringify(st2.j?.wlFix));
-ok("补丁 core 已是补丁后", ["already", "patched"].includes(st2.j?.wlFix?.core), st2.j?.wlFix?.core);
-ok("补丁 pond 已是补丁后", ["already", "patched"].includes(st2.j?.wlFix?.pond), st2.j?.wlFix?.pond);
+ok("state 里不再有 wlFix", st2.j && !("wlFix" in st2.j), JSON.stringify(st2.j?.wlFix));
 
 console.log(`\nPASS ${pass.length} / FAIL ${fail.length}`);
 for (const f of fail) console.log("  FAIL:", f);
