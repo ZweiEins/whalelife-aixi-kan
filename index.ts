@@ -336,6 +336,8 @@ async function runQwenTasks() {
 const QODER_AUTH_FILE = join(homedir(), ".waygate", "qoc", "credential.json");
 const QODER_OPENAPI = "https://openapi.qoder.com.cn";
 const MMCODE_AUTH_FILE = join(homedir(), ".waygate", "mmcode", "credential.json");
+/** MiniMax Code 本地反代端口（waygate-mmcode 默认 8788） */
+const MMCODE_PORT = 8788;
 const MMCODE_API = "https://agent.minimax.cn";
 function qoderAuth() {
   try {
@@ -1391,7 +1393,7 @@ function psRun(script: string) {
   });
 }
 
-type PortOwner = { pid: number; name: string; cmd: string; isWb: boolean; unknown?: boolean };
+type PortOwner = { pid: number; name: string; cmd: string; isWb: boolean; isMm?: boolean; unknown?: boolean };
 
 /** 查端口被谁占着；没人听返回 null。isWb 看命令行里有没有 waygate */
 async function portOwner(port: number): Promise<PortOwner | null> {
@@ -1408,7 +1410,7 @@ async function portOwner(port: number): Promise<PortOwner | null> {
     const j = JSON.parse(line);
     if (!j.live) return null;
     const cmd = String(j.cmd || "");
-    return { pid: Number(j.pid) || 0, name: String(j.name || ""), cmd, isWb: /waygate|wb-proxy/i.test(cmd) };
+    return { pid: Number(j.pid) || 0, name: String(j.name || ""), cmd, isWb: /waygate|wb-proxy/i.test(cmd), isMm: /waygate-mmcode/i.test(cmd) };
   } catch {
     return { pid: 0, name: "", cmd: "", isWb: false, unknown: true };
   }
@@ -1477,6 +1479,67 @@ async function stopRelay(account: any, index: number) {
   return { ok: false, port, error: "发了停止（PID " + owner.pid + "），但 " + port + " 还占着" };
 }
 
+// ── MiniMax 反代（waygate-mmcode，默认 8788）────────────────
+/** 探 MiniMax 反代状态：端口在不在听、入口找没找到、有没有登录态。只读，不动进程。 */
+async function minimaxRelayInfo() {
+  return {
+    port: MMCODE_PORT,
+    online: await probePort(MMCODE_PORT),
+    entry: !!mmcodeEntry(),
+    hasCred: existsSync(MMCODE_AUTH_FILE)
+  };
+}
+/** 启动 MiniMax 反代：端口被别的程序占着就报错不动它。用 process.execPath 跑入口 js（插件进程 PATH 里没有 npm 全局 bin） */
+async function startMinimaxRelay() {
+  const port = MMCODE_PORT;
+  const owner = await portOwner(port);
+  if (owner && owner.unknown) return { ok: false, port, error: "查不出端口 " + port + " 被谁占着，没动" };
+  if (owner && owner.isMm) {
+    setRelayIntent("minimax", true);
+    return { ok: true, port, online: true, already: true };
+  }
+  if (owner) return { ok: false, port, error: "端口 " + port + " 被 " + (owner.name || "别的程序") + "（PID " + owner.pid + "）占着，不是 waygate-mmcode，没动它" };
+  const entry = mmcodeEntry();
+  if (!entry) return { ok: false, port, error: "没找到 waygate-mmcode（~/.npm 全局目录里没有 waygate-mmcode/dist/index.js），先 npm i -g waygate-mmcode" };
+  const { log } = spawnNode([entry, "serve", "--port", String(port)], {}, "relay-mm-" + port, false, true);
+  for (let i = 0; i < 40; i++) {
+    await sleep(250);
+    if (await probePort(port)) {
+      setRelayIntent("minimax", true);
+      return { ok: true, port, online: true, already: false, log: tailLog(log, 12) };
+    }
+  }
+  const tail = tailLog(log, 20);
+  return {
+    ok: false,
+    port,
+    online: false,
+    log: tail,
+    error: "MiniMax 反代起来了但 " + port + " 十秒内没在听" + (tail ? "（日志末尾：" + tail.split(/\r?\n/).pop() + "）" : "")
+  };
+}
+/** 停掉 MiniMax 反代：只结束命令行里带 waygate-mmcode 的那个进程，别人的端口不碰 */
+async function stopMinimaxRelay() {
+  const port = MMCODE_PORT;
+  const owner = await portOwner(port);
+  if (!owner) {
+    setRelayIntent("minimax", false);
+    return { ok: true, port, online: false, already: true };
+  }
+  if (owner.unknown) return { ok: false, port, error: "查不出端口 " + port + " 上是谁，没动" };
+  if (!owner.isMm) return { ok: false, port, error: "端口 " + port + " 上是 " + (owner.name || "别的程序") + "（PID " + owner.pid + "），命令行里没有 waygate-mmcode，没动它" };
+  const r = await psRun("Stop-Process -Id " + owner.pid + " -Force -ErrorAction SilentlyContinue; 'ok'");
+  if (!/ok/.test(r.out)) return { ok: false, port, error: (r.err || "停止进程失败").slice(0, 300) };
+  for (let i = 0; i < 20; i++) {
+    await sleep(200);
+    if (!(await portOwner(port))) {
+      setRelayIntent("minimax", false);
+      return { ok: true, port, online: false, already: false, pid: owner.pid };
+    }
+  }
+  return { ok: false, port, error: "发了停止（PID " + owner.pid + "），但 " + port + " 还占着" };
+}
+
 // ── 反代日志与进程 ───────────────────────────────
 function safeName(s: any) {
   return String(s || "x").replace(/[^\w.-]+/g, "_");
@@ -1494,6 +1557,16 @@ function tailLog(path: string, lines = 60) {
   } catch {
     return "";
   }
+}
+/** mmcode 的 JS 入口（waygate-mmcode/dist/index.js）：插件进程 PATH 里没有 npm 全局 bin，只能自己找绝对路径 */
+function mmcodeEntry() {
+  const rel = join("node_modules", "waygate-mmcode", "dist", "index.js");
+  const roots = [process.env.APPDATA ? join(String(process.env.APPDATA), "npm") : "", join(homedir(), "AppData", "Roaming", "npm")];
+  for (const r of roots) {
+    const p = r ? join(r, rel) : "";
+    if (p && existsSync(p)) return p;
+  }
+  return "";
 }
 /** wb 的 JS 入口：直接 node 跑它，就不再经 cmd */
 function wbEntry() {
@@ -1751,6 +1824,20 @@ async function healRelays() {
         }
         healed.push(a.id + ":" + port);
       } catch {}
+    }
+    // MiniMax：默认也开着（用户点过停止才不拉）；登录态不在就跳过
+    if (intent["minimax"] !== false && existsSync(MMCODE_AUTH_FILE) && mmcodeEntry()) {
+      const port = MMCODE_PORT;
+      if (await probePort(port)) {
+        skipped.push("minimax:" + port + " 已在");
+      } else if (await portOwner(port)) {
+        skipped.push("minimax:" + port + " 被别人占着");
+      } else {
+        try {
+          spawnNode([mmcodeEntry(), "serve", "--port", String(port)], {}, "relay-mm-" + port, false, true);
+          healed.push("minimax:" + port);
+        } catch {}
+      }
     }
     return { healed, skipped };
   } finally {
@@ -2413,9 +2500,13 @@ function qoderHtml(q){
     btnId: 'qocCheckin', btnText: 'Qoder 签到', stampId: 'qocStamp'
   });
 }
-function minimaxHtml(m){
+function minimaxHtml(m, relay){
   if (!m) return '';
-  if (!m.ok) return '<div class="card low"><div class="head"><span class="name">MiniMax</span><span class="sub">MiniMax Code</span></div><div class="err">' + esc(m.error || '读不到') + '</div></div>';
+  const rl = relay || null;
+  const relayBtn = rl
+    ? '<button class="pill link ' + (rl.online ? 'on' : 'off') + '" data-mm-relay="' + (rl.online ? 'stop' : 'start') + '" title="' + (rl.online ? '停掉 MiniMax 本地反代（8788）' : '启动 MiniMax 本地反代（8788）') + '">反代 ' + esc(rl.port) + (rl.online ? ' 在线' : ' 离线') + '</button>'
+    : '';
+  if (!m.ok) return '<div class="card low"><div class="head"><span class="name">MiniMax</span><span class="sub">MiniMax Code</span></div>' + relayBtn + '<div class="err">' + esc(m.error || '读不到') + '</div></div>';
   const ci = m.checkin || {};
   const st = ci.ok ? (ci.todayChecked ? '今日已签' : '今日未签') : '签到状态读不到';
   const now = Date.now();
@@ -2437,11 +2528,12 @@ function minimaxHtml(m){
     pill: st, pillOn: !!(ci.ok && ci.todayChecked),
     lines: [
       tokExp ? '令牌到期：' + esc(tokExp) + (tokHours != null ? '（剩 ' + tokHours + ' 小时）' : '') + ' · ' + (m.canRefresh ? '有刷新令牌，自动续期' : '没有刷新令牌，过期要重登') : '',
-      '签到：' + esc(st) + (ci.ok && ci.points != null ? ' · 今日 ' + ci.points + ' 分' : '') + (ci.ok && ci.bonus ? ' · 加分 ' + ci.bonus : '')
+      '签到：' + esc(st) + (ci.ok && ci.points != null ? ' · 今日 ' + ci.points + ' 分' : '') + (ci.ok && ci.bonus ? ' · 加分 ' + ci.bonus : ''),
+      '本地反代：' + (rl ? (rl.online ? '8788 在线' : (rl.entry ? '8788 离线（点右上角反代按钮启动）' : '8788 离线，且本机没装 waygate-mmcode（npm i -g waygate-mmcode）')) : '未知')
     ],
     packages,
     emptyPkgs: '这个号当下没有剩余积分包。',
-    btnId: 'mmCheckin', btnText: 'MiniMax 签到', stampId: 'mmStamp'
+    foot: '<div class="rowbtns"><button data-mm-checkin="1">MiniMax 签到</button>' + relayBtn + '</div>'
   });
 }
 let STATE = null;
@@ -2461,12 +2553,13 @@ function paint(j){
     ? ('上次自动签到 ' + al.day + ' ' + new Date(al.at).toLocaleTimeString() + '：' + (al.text || (al.ok ? '完成' : '失败')))
     : (ac.enabled === false ? '自动签到关着' : '今天还没到点 / 还没跑过');
   document.getElementById('summary').innerHTML = summaryHtml(j.summary);
-  document.getElementById('platforms').innerHTML = [qwenworkHtml(j.qwenwork, j.qwenworkTask, j.qwenTaskRun), qoderHtml(j.qoder), minimaxHtml(j.minimax)].filter(Boolean).join('');
+  document.getElementById('platforms').innerHTML = [qwenworkHtml(j.qwenwork, j.qwenworkTask, j.qwenTaskRun), qoderHtml(j.qoder), minimaxHtml(j.minimax, j.minimaxRelay)].filter(Boolean).join('');
   const lowOnes = (j.accounts || []).filter((a) => a.loggedIn && typeof a.total === 'number' && a.total < j.lowThreshold);
   const offline = (j.accounts || []).filter((a) => a.loggedIn && !a.relayOnline);
   const notes = [];
   if (lowOnes.length) notes.push(lowOnes.map((a) => (a.nickname || a.label) + ' 只剩 ' + a.total + ' 分').join('；') + '，低于提醒线 ' + j.lowThreshold + ' 分。');
   if (offline.length) notes.push(offline.map((a) => (a.nickname || a.label) + ' 的反代 ' + a.port + ' 没在跑，WL 调模型会失败').join('；') + '。');
+  if (j.minimaxRelay && !j.minimaxRelay.online && j.minimax && j.minimax.ok) notes.push('MiniMax 反代 ' + j.minimaxRelay.port + ' 没在跑，MiniMax 模型调不了（点 MiniMax 卡上的反代按钮可启动）。');
   const ghosts = (j.accounts || []).filter((a) => !a.loggedIn);
   if (ghosts.length) notes.push(ghosts.map((a) => a.label).join('、') + ' 还没登录（去「账号」页点「登录」）。');
   const banner = document.getElementById('banner');
@@ -2524,6 +2617,43 @@ document.getElementById('checkin').onclick = async () => {
 };
 let qwTaskTimer = null;
 document.getElementById('platforms').addEventListener('click', async (ev) => {
+  const rb = ev.target.closest('button[data-mm-relay]');
+  if (rb) {
+    const action = rb.dataset.mmRelay;
+    if (action === 'stop' && !arm(rb, '确认停止？')) {
+      document.getElementById('stamp').textContent = '再点一次就停掉 MiniMax 反代（4 秒内有效）';
+      return;
+    }
+    disarm(rb);
+    if (relayBusy) return;
+    relayBusy = true;
+    rb.disabled = true;
+    rb.textContent = action === 'start' ? '启动中…' : '停止中…';
+    try {
+      const j = await postJson('/plugins/buddy-credits/relay', { id: 'minimax', action });
+      document.getElementById('stamp').textContent = j.ok ? ('MiniMax 反代' + (action === 'start' ? '已启动' : '已停止') + (j.already ? '（本来就是）' : '')) : ('没成功：' + (j.error || ''));
+      await load(true);
+    } catch (e) {
+      document.getElementById('stamp').textContent = '操作失败：' + e.message;
+    } finally { relayBusy = false; rb.disabled = false; }
+    return;
+  }
+  const cb = ev.target.closest('button[data-mm-checkin]');
+  if (cb) {
+    cb.disabled = true;
+    const old = cb.textContent;
+    cb.textContent = '签到中…';
+    try {
+      const j = await postJson('/plugins/buddy-credits/minimax-checkin', {});
+      document.getElementById('stamp').textContent = j.ok
+        ? ('MiniMax 签到：' + (j.already ? '今天已签过' : (j.points != null ? '+' + j.points + ' 分' : '完成')))
+        : ('MiniMax 签到失败：' + (j.error || ''));
+      await load(true);
+    } catch (e) {
+      document.getElementById('stamp').textContent = 'MiniMax 签到失败：' + e.message;
+    } finally { cb.disabled = false; cb.textContent = old; }
+    return;
+  }
   const b = ev.target.closest('[data-qw-task]');
   if (!b) return;
   const setStamp = (t) => { const el = document.getElementById('qwTaskStamp'); if (el) el.textContent = t; };
@@ -3025,7 +3155,10 @@ export async function apply(ctx: any) {
   qwenTaskInvalidate = () => { cache = null; };
   const getState = async (force = false) => {
     // 反代在不在线随时会变（手动起停、reload 后自愈），不跟着积分一起缓存 60 秒
-    if (cache) await Promise.all(cache.accounts.map(async (a: any) => { if (a.loggedIn) a.relayOnline = await probePort(a.port); }));
+    if (cache) {
+      await Promise.all(cache.accounts.map(async (a: any) => { if (a.loggedIn) a.relayOnline = await probePort(a.port); }));
+      if (cache.minimaxRelay) cache.minimaxRelay.online = await probePort(cache.minimaxRelay.port);
+    }
     if (!force && cache && Date.now() - cache.at < 60000) return { ...cache, qwenTaskRun };
     const accounts = await Promise.all(loadAccounts().map((a, i) => fetchAccount(a, i)));
     const history = recordSamples(accounts);
@@ -3052,6 +3185,7 @@ export async function apply(ctx: any) {
     summary.platformTotal = round2(platformCredits.reduce((s, p) => s + p.remaining, 0));
     summary.grandTotal = round2((Number(summary.total) || 0) + summary.platformTotal);
     cache = { at: now, lowThreshold: threshold, checkin, usage, summary, accounts, qwenwork, qwenworkTask, qoder, minimax,
+      minimaxRelay: await minimaxRelayInfo(),
       autoCheckin: { ...autoCheckinCfg(), last: autoCheckinLast() } };
     return { ...cache, qwenTaskRun };
   };
@@ -3093,18 +3227,25 @@ export async function apply(ctx: any) {
         json(res, 400, { ok: false, error: "action 只能是 start 或 stop" });
         return;
       }
-      const accounts = loadAccounts();
-      const index = accounts.findIndex((a: any) => String(a.id) === id);
-      if (index < 0) {
-        json(res, 400, { ok: false, error: "没这个号：" + (id || "空") });
-        return;
-      }
       if (relayBusy) {
         json(res, 429, { ok: false, error: "上一个起停还没走完，等两秒再点" });
         return;
       }
       relayBusy = true;
       try {
+        // id === "minimax" 走 MiniMax 本地反代（8788）；其余按 WorkBuddy 号走原来的逻辑
+        if (id === "minimax") {
+          const out = action === "start" ? await startMinimaxRelay() : await stopMinimaxRelay();
+          cache = null;
+          json(res, 200, out);
+          return;
+        }
+        const accounts = loadAccounts();
+        const index = accounts.findIndex((a: any) => String(a.id) === id);
+        if (index < 0) {
+          json(res, 400, { ok: false, error: "没这个号：" + (id || "空") });
+          return;
+        }
         const out = action === "start" ? await startRelay(accounts[index], index) : await stopRelay(accounts[index], index);
         cache = null;
         json(res, 200, out);

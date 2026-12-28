@@ -145,6 +145,11 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.19
+
+- MiniMax 也能一键起停反代了：MiniMax 卡片右上角多了「反代 8788 在线/离线」按钮，状态接口 `state.minimaxRelay` 带端口、在线、有没有找到 waygate-mmcode 入口、有没有登录态；页面顶部离线时也会红条提示。
+- `POST /plugins/buddy-credits/relay` 加了 `id: "minimax"` 这一路（WorkBuddy 号的逻辑照旧）。启动用 `process.execPath` 跑 `waygate-mmcode/dist/index.js serve --port 8788`（插件进程 PATH 里没有 npm 全局 bin）；端口被别的程序占着就报错不动它；停止只结束命令行里带 waygate-mmcode 的进程。`healRelays` 里也兜底把 MiniMax 反代拉起来（用户点过停止的除外）。
+
 ### 0.1.18
 
 - **不再自动改写宿主和其他插件**：去掉插件加载时和每 30 分钟对 `apply-wl-fixes.mjs` 的自动调用，页面上的「WL 补丁」状态条一并去掉。`apply-wl-fixes.mjs` 保留为手动工具，README 里写明了用法。
