@@ -1,0 +1,471 @@
+/*! WhaleLife「子代理」子插件 · 页面（运行 / 设置 / 接入说明，纯 HTML 字符串，无宿主依赖）。
+ * 页面脚本是模板字符串里的纯 JS（不带 TS 类型）。
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+import { DEFAULT_SYSTEM_PROMPT, HANDS_TOOLS } from "./config.mjs";
+
+const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const js = (v) => JSON.stringify(v);
+
+export function renderRunnerPage({ readme = "" } = {}) {
+  const defPrompt = esc(DEFAULT_SYSTEM_PROMPT);
+  const toolChips = HANDS_TOOLS.map((t) => `<label class="chip"><input type="checkbox" data-tool value="${esc(t)}"> <span>${esc(t)}</span></label>`).join("");
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>子代理</title>
+<style>
+:root{--line:rgba(127,127,127,.28);--muted:#6b7181;--ok:#1f9d6b;--warn:#b0761b;--bad:#c0392b;--accent:#6158d9}
+*{box-sizing:border-box}
+body{margin:0;padding:14px 18px 40px;font-family:system-ui,"Segoe UI",sans-serif;font-size:13.5px;line-height:1.65;color:inherit;background:transparent}
+.tabs{display:flex;gap:6px;margin:0 0 12px}
+.tab{border:1px solid var(--line);background:transparent;border-radius:8px;padding:6px 14px;cursor:pointer;font-size:13px;color:inherit}
+.tab.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.pg[hidden]{display:none}
+fieldset{border:1px solid var(--line);border-radius:12px;padding:6px 16px 14px;margin:0 0 14px;min-inline-size:0}
+legend{padding:0 8px;font-size:12.5px;font-weight:600}
+.row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-top:8px}
+.row>div{flex:1 1 180px;min-width:0}
+label.f{display:block;margin:6px 0 3px;font-size:12px;color:var(--muted)}
+input[type=text],input[type=number],select,textarea{width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:7px;background:transparent;color:inherit;font:inherit}
+textarea{min-height:70px;resize:vertical}
+button{border:1px solid var(--line);border-radius:8px;padding:6px 12px;background:transparent;color:inherit;cursor:pointer;font-size:13px}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.45;cursor:not-allowed}
+.tip{font-size:12px;color:var(--muted)}
+.stats{display:flex;gap:8px;flex-wrap:wrap}
+.stat{border:1px solid var(--line);border-radius:10px;padding:6px 12px;min-width:88px}
+.stat b{display:block;font-size:15px}
+.stat span{font-size:11.5px;color:var(--muted)}
+.badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11.5px;border:1px solid transparent}
+.st-queued{background:rgba(127,127,127,.16)}
+.st-running{background:rgba(97,88,217,.16);color:#4b43b8}
+.st-completed{background:rgba(31,157,107,.16);color:var(--ok)}
+.st-failed{background:rgba(192,57,43,.16);color:var(--bad)}
+.st-max_steps{background:rgba(176,118,27,.18);color:var(--warn)}
+.st-aborted{background:rgba(176,118,27,.18);color:var(--warn)}
+.st-cancelled{background:rgba(127,127,127,.18)}
+.st-interrupted{background:rgba(127,127,127,.18)}
+.st-timeout{background:rgba(176,118,27,.18);color:var(--warn)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:10px}
+.card{border:1px solid var(--line);border-radius:12px;padding:10px 12px;cursor:pointer}
+.card.on{outline:2px solid var(--accent)}
+.card .t{font-weight:600;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.card .m{font-size:12px;color:var(--muted);margin-top:3px}
+.card .acts{display:flex;gap:6px;margin-top:6px}
+.card .acts button{padding:3px 9px;font-size:12px}
+.proc{margin-top:10px;border:1px dashed var(--line);border-radius:10px;padding:8px 10px;max-height:340px;overflow:auto;font-size:12px}
+.proc .ev{border-bottom:1px solid rgba(127,127,127,.14);padding:4px 0}
+.proc .ev:last-child{border-bottom:0}
+.ev .hd{color:var(--muted)}
+.ev .args{color:var(--muted)}
+.ev.err{color:var(--bad)}
+.pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;background:rgba(127,127,127,.14);margin-right:4px}
+.filters{display:flex;gap:6px;margin:8px 0}
+.filters button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+.chip{border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12px;display:inline-flex;align-items:center;gap:4px}
+.chips input{margin:0}
+details summary{cursor:pointer;font-size:12.5px;color:var(--muted)}
+pre.doc{white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.7;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:480px;overflow:auto}
+mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
+</style></head><body>
+<div class="tabs">
+  <button class="tab active" data-pg="run">运行</button>
+  <button class="tab" data-pg="set">设置</button>
+  <button class="tab" data-pg="doc">接入说明</button>
+</div>
+
+<section class="pg" id="pg-run">
+  <fieldset><legend>状态</legend>
+    <div id="stats" class="stats"></div>
+    <div id="banner" class="tip" style="margin-top:8px"></div>
+  </fieldset>
+
+  <fieldset><legend>试一句</legend>
+    <div class="row">
+      <div><label class="f" for="q-model">模型</label><select id="q-model"></select></div>
+      <div><label class="f" for="q-mode">模式</label><select id="q-mode"><option value="read-only">只读</option><option value="workspace-write">可写（workspace-write）</option></select></div>
+      <div><label class="f" for="q-steps">步数</label><input id="q-steps" type="number" min="1" max="50" value="12"></div>
+      <div style="flex:0 0 auto"><button id="q-go" class="primary">运行</button></div>
+    </div>
+    <p class="tip" style="margin:4px 0 0">这里的模型来自 WhaleLife 的「模型服务」配置；没有想要的模型，去 WL 的模型服务里添加 provider 和对话模型（或让你的 AI 帮你调 <code>/api/model-config</code> 加），加好后再回这里选。<a href="#models" target="_top"><b>打开模型服务 →</b></a></p>
+    <label class="f" for="q-task">任务说明</label>
+    <textarea id="q-task" placeholder="例如：读 E:\\whalelife-main\\README.md，用三句话总结"></textarea>
+    <div id="q-msg" class="tip" style="margin-top:6px"></div>
+    <div class="proc" id="q-proc" hidden></div>
+  </fieldset>
+
+  <fieldset><legend>子代理</legend>
+    <div class="filters" id="filters">
+      <button data-f="all" class="on">全部</button>
+      <button data-f="running">运行中</button>
+      <button data-f="done">已完成</button>
+      <button data-f="failed">失败</button>
+      <button id="clear-done" style="margin-left:auto">清空已完成</button>
+    </div>
+    <div class="cards" id="cards"></div>
+    <div id="cards-empty" class="tip">还没有运行记录。上面试一句，或在对话里让助手派一个。</div>
+  </fieldset>
+
+  <fieldset><legend>豆包（桌面端 CDP）</legend>
+    <div class="stats" id="db-stats"></div>
+    <div class="tip" id="db-tip" style="margin-top:6px"></div>
+    <div class="row">
+      <div><button id="db-start">启动豆包（后台）</button></div>
+      <div><button id="db-checkin">一键签到</button></div>
+    </div>
+    <div id="db-msg" class="tip" style="margin-top:6px"></div>
+  </fieldset>
+</section>
+
+<section class="pg" id="pg-set" hidden>
+  <fieldset><legend>模型</legend>
+    <div class="row">
+      <div><label class="f" for="s-default">默认模型</label><select id="s-default"></select></div>
+      <div><label class="f" for="s-fallback">备用模型（一行一个，默认失败时按序换）</label><textarea id="s-fallback" style="min-height:52px"></textarea></div>
+    </div>
+    <p class="tip">模型本身归 WhaleLife 管：这里只列 WL 模型服务里<b>已启用、类型 chat、可调用</b>的对话模型，插件不自己配模型、也不内嵌增删。要新增/移除模型（反代或外部 API 都行），去 WL 的「模型服务」页做，或调 <code>/api/model-config</code>；加好回来刷新这个页面就能选。选 <code>doubao</code> 走豆包桌面端（不需要 WL 模型，一问一答、不带工具）。</p>
+    <div class="row"><div style="flex:0 0 auto"><a href="#models" target="_top"><button type="button">打开模型服务 →</button></a></div><div id="s-models-count" class="tip"></div></div>
+  </fieldset>
+  <fieldset><legend>运行参数</legend>
+    <div class="row">
+      <div><label class="f" for="s-steps">最大步数（1–50）</label><input id="s-steps" type="number" min="1" max="50"></div>
+      <div><label class="f" for="s-timeout">超时（秒，10–1800）</label><input id="s-timeout" type="number" min="10" max="1800"></div>
+      <div><label class="f" for="s-out">输出截断（字节，1000–200000）</label><input id="s-out" type="number" min="1000" max="200000"></div>
+      <div><label class="f" for="s-mode">默认模式</label><select id="s-mode"><option value="read-only">只读</option><option value="workspace-write">可写（workspace-write）</option></select></div>
+    </div>
+    <div class="row">
+      <div><label class="f" for="s-conc">并发上限（1–5）</label><input id="s-conc" type="number" min="1" max="5"></div>
+      <div><label class="f" for="s-runs">保留记录条数（1–500）</label><input id="s-runs" type="number" min="1" max="500"></div>
+    </div>
+    <label class="f" for="s-roots">允许根目录（一行一个；空 = 跟随「手」插件的 roots）</label>
+    <textarea id="s-roots" style="min-height:52px" placeholder="E:\\whalelife-main"></textarea>
+  </fieldset>
+  <fieldset><legend>工具集</legend>
+    <p class="tip">勾选允许子代理用的「手」（hands）工具。只读模式下写文件/跑命令会自动被过滤掉，模型看不到也调不到。</p>
+    <div class="chips" id="s-tools">${toolChips}</div>
+  </fieldset>
+  <fieldset><legend>系统提示词（留空用内置默认）</legend>
+    <textarea id="s-prompt" style="min-height:120px"></textarea>
+    <details style="margin-top:6px"><summary>看内置默认提示词</summary><pre class="doc">${defPrompt}</pre></details>
+  </fieldset>
+  <fieldset><legend>豆包桌面端</legend>
+    <div class="row">
+      <div><label class="f" for="s-db-exe">豆包可执行文件</label><input id="s-db-exe" type="text" placeholder="G:\\Doubao\\app\\Doubao.exe"></div>
+      <div><label class="f" for="s-db-port">调试端口</label><input id="s-db-port" type="number" min="1024" max="65535"></div>
+    </div>
+    <div class="row">
+      <div><label class="f"><input type="checkbox" id="s-db-auto"> 需要时由插件后台拉起豆包（最小化、不抢焦点）</label></div>
+      <div><label class="f"><input type="checkbox" id="s-db-checkin"> 自动签到</label></div>
+      <div><label class="f" for="s-db-time">每天时间（HH:MM）</label><input id="s-db-time" type="time" step="60"></div>
+    </div>
+  </fieldset>
+  <div class="row">
+    <div><button id="s-save" class="primary">保存</button></div>
+    <div><button id="s-reset">恢复默认</button></div>
+    <div id="s-msg" class="tip"></div>
+  </div>
+</section>
+
+<section class="pg" id="pg-doc" hidden>
+  <fieldset><legend>怎么用</legend>
+    <p><b>网页对话 / QQ 私聊里直接说</b>（不用记工具名）：</p>
+    <ul>
+      <li>「派个子代理去 E:\\whalelife-main\\plugins 看看有哪些插件，每个一句话总结」</li>
+      <li>「用 MiniMax 子代理把 README 里关于反代的段落整理成清单，只读就行」</li>
+      <li>「开两个子代理：A 读 A 文件总结，B 读 B 文件总结，都只读」</li>
+      <li>「异步开个子代理去审这个文件，跑完我再问你」</li>
+    </ul>
+    <p>也可以直接提工具名：<code>subagent_run</code>（派活）、<code>subagent_status</code>（看状态/结果）、<code>subagent_list</code>（列最近）、<code>subagent_stop</code>（停）、<code>subagent_delete</code>（删记录）。</p>
+    <p><b>参数</b>：<code>task</code>（必填）、<code>label</code>、<code>model</code>、<code>max_steps</code>、<code>mode</code>（<code>read-only</code> 默认 / <code>workspace-write</code>）、<code>tools</code>（覆盖本次工具集）、<code>wait</code>（<code>false</code> 立刻返回 id）。</p>
+  </fieldset>
+  <fieldset><legend>权限</legend>
+    <ul>
+      <li>默认<b>只读</b>：只给 <code>hands_list</code> / <code>hands_read</code>；要写文件或跑命令必须在派活时给 <code>mode="workspace-write"</code>。</li>
+      <li>文件与命令都经<b>「手」（hands）插件</b>执行，受 hands 的 <code>roots</code> 限制；插件的 <code>allowedRoots</code> 是额外提示与约定。</li>
+      <li>危险级：<code>subagent_run</code> / <code>stop</code> / <code>delete</code> 是 <code>ask</code>，<code>status</code> / <code>list</code> 是 <code>safe</code>；走 WL 的权限机制。</li>
+    </ul>
+  </fieldset>
+  <fieldset><legend>模型与花费</legend>
+    <ul>
+      <li><b>模型从哪来</b>：子代理不自己配模型，用的是 WL「模型服务」里已启用的可调用对话模型（反代或外部 API 都行）。要加/删模型，去 WL 的「模型服务」页（<a href="#models" target="_top">打开模型服务 →</a>）加 provider + 对话模型，或调 <code>/api/model-config</code>。</li>
+      <li>WL 里一个可调用模型都没有时，<code>subagent_run</code> 会报「没有可用的模型：……请先去模型服务加一个」。</li>
+      <li>默认用设置里的默认模型（留空自动挑一个可用的）；<code>model</code> 参数可临时换；<b>调用失败时按 <code>fallbackModels</code> 实时换下一个模型</b>（比如某个反代挂了）。</li>
+      <li>每次运行记录模型、步数、token（prompt / completion / cached），运行页与 <code>subagent_status</code> 里都能看。</li>
+      <li>选 <code>doubao</code> 时走豆包桌面端：<b>不需要 WL 模型</b>，也不消耗反代积分。</li>
+    </ul>
+  </fieldset>
+  <fieldset><legend>已知限制</legend>
+    <ul>
+      <li>独立上下文：不带人格、不带记忆；每步都会把任务与工具结果发给所选模型。</li>
+      <li>到步数上限（默认 12）/ 总超时（默认 300 秒）会中止并说明；连续 3 次完全相同的工具调用判定为没有进展。</li>
+      <li>工具输出截断（默认 16000 字节）；过程轨迹只留摘要，不保存完整正文。</li>
+      <li>豆包后端是一问一答，不带工具。</li>
+    </ul>
+  </fieldset>
+  <fieldset><legend>免责声明</legend>
+    <p>本插件通过本地反代和第三方平台（豆包桌面端、MiniMax、千问办公等）的登录态工作，用的不是各家的官方公开 API，随时可能因为上游改接口或风控而失效。它仅供个人学习、自用和体验，请遵守各平台的用户条款，由此产生的账号限流、封禁或数据变化，作者不承担责任。插件按原样提供，不保证任何功能的可用性和持续性；使用前请自行评估风险。</p>
+  </fieldset>
+  <fieldset><legend>README（原文）</legend>
+    <details><summary>展开看</summary><pre class="doc">${esc(readme)}</pre></details>
+  </fieldset>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const API = "/plugins/buddy-credits/subagent";
+let STATE = null, SELECTED = null, FILTER = "all", TIMER = null, PROC_TIMER = null;
+const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const fmtMs = (ms) => ms == null ? "—" : (ms < 1000 ? Math.round(ms) + "ms" : (ms < 60000 ? (ms / 1000).toFixed(1) + "s" : Math.floor(ms / 60000) + "m" + Math.round((ms % 60000) / 1000) + "s"));
+const fmtK = (n) => n == null ? "0" : (n >= 10000 ? (n / 1000).toFixed(1) + "k" : String(n));
+const ST = { queued: "排队", running: "运行中", completed: "完成", failed: "失败", max_steps: "超步数", aborted: "无进展中止", cancelled: "取消", interrupted: "中断", timeout: "超时" };
+async function post(path, body) {
+  const r = await fetch(API + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
+  const j = await r.json().catch(() => ({}));
+  return { status: r.status, ...j };
+}
+document.querySelectorAll(".tab").forEach((b) => { b.onclick = () => {
+  document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === b));
+  document.querySelectorAll(".pg").forEach((s) => { s.hidden = s.id !== "pg-" + b.dataset.pg; });
+}; });
+
+function renderStats() {
+  if (!STATE) return;
+  const t = STATE.today || {};
+  const db = STATE.doubao || {};
+  const rows = [
+    ["运行中", STATE.running || 0],
+    ["排队", STATE.queued || 0],
+    ["今天次数", t.runs || 0],
+    ["今天 token", fmtK(t.total || 0)],
+    ["手", STATE.hands && STATE.hands.installed ? "在" : "不在"],
+    ["默认模型", STATE.config.defaultModel || "未设"],
+    ["豆包", db.ok ? "可用" : (db.cdp ? "草稿页缺" : "没开")],
+  ];
+  $("stats").innerHTML = rows.map(([k, v]) => '<div class="stat"><b>' + esc(String(v)) + '</b><span>' + esc(k) + '</span></div>').join("");
+  const notes = [];
+  if (!STATE.hands || !STATE.hands.installed) notes.push("「手」（hands）插件没装/没启用：子代理没法读写文件或跑命令。");
+  if (!STATE.config.defaultModel) notes.push("还没设默认模型：自动挑一个可用的反代模型；一个都没有就去 WL「模型服务」加一个能用的对话模型。");
+  if (!(STATE.models || []).length) notes.push("WL 的模型服务里还没有可调用的对话模型（chat 且 openai-compatible）：去「模型服务」加一个 provider + 对话模型（或调 /api/model-config），加好回来刷新。");
+  $("banner").textContent = notes.join(" ");
+  $("banner").style.color = notes.length ? "var(--warn)" : "";
+  $("db-stats").innerHTML = [
+    ["端口", db.port || 9223],
+    ["9223", db.cdp ? "通" : "不通"],
+    ["对话页", db.chatPage ? "有" : "无"],
+    ["可执行", db.exeExists ? "有" : "缺"],
+  ].map(([k, v]) => '<div class="stat"><b>' + esc(String(v)) + '</b><span>' + esc(k) + '</span></div>').join("");
+  $("db-tip").textContent = db.ok
+    ? "豆包在后台跑着（调试端口通、对话页在），可以直接选 doubao 试试。"
+    : (db.cdp ? "端口通但没对话页：等豆包加载，或点「启动豆包（后台）」。" : "豆包没开或没带调试端口：点「启动豆包（后台）」会带 --remote-debugging-port=" + (db.port || 9223) + " 最小化拉起；如果豆包已经在运行但没带端口，请先退出它。");
+  const ci = STATE.checkin;
+  $("db-msg").textContent = ci ? ("上次签到：" + (ci.day || "") + " · " + (ci.checked_in ? "已签（+ " + (ci.reward_amount || 0) + " 额度，连 " + (ci.continuous_days || 0) + " 天）" : (ci.ok ? "未签" : ("失败 " + (ci.error || "")))) + " · 累计 " + (ci.total_points || 0)) : "还没签到记录。";
+}
+
+function cardHtml(r) {
+  const t = r.label || (r.task || "").slice(0, 40);
+  const dur = r.durationMs != null ? fmtMs(r.durationMs) : (r.started ? fmtMs(Date.now() - r.started) : "—");
+  const prog = r.status === "running" ? ("第 " + (r.steps || 0) + "/" + (r.maxSteps || 0) + " 步") : ("步 " + (r.steps || 0));
+  const tok = r.usage ? (fmtK(r.usage.total || 0) + " tok") : "";
+  const acts = [];
+  if (r.status === "running" || r.status === "queued") acts.push('<button data-stop="' + esc(r.id) + '">停止</button>');
+  else {
+    acts.push('<button data-open="' + esc(r.id) + '">看过程</button>');
+    acts.push('<button data-del="' + esc(r.id) + '">删除</button>');
+  }
+  return '<div class="card' + (SELECTED === r.id ? " on" : "") + '" data-card="' + esc(r.id) + '">'
+    + '<div class="t"><span class="badge st-' + esc(r.status) + '">' + esc(ST[r.status] || r.status) + '</span>' + esc(t) + '</div>'
+    + '<div class="m">' + esc(r.model || "") + ' · ' + esc(prog) + ' · ' + esc(dur) + (tok ? " · " + esc(tok) : "") + (r.mode === "workspace-write" ? " · 可写" : " · 只读") + '</div>'
+    + '<div class="acts">' + acts.join("") + '</div></div>';
+}
+function renderCards() {
+  const runs = (STATE && STATE.runs) || [];
+  const done = runs.filter((r) => r.status === "completed");
+  const failed = runs.filter((r) => !["completed", "running", "queued"].includes(r.status));
+  let list = runs;
+  if (FILTER === "running") list = runs.filter((r) => r.status === "running" || r.status === "queued");
+  if (FILTER === "done") list = done;
+  if (FILTER === "failed") list = failed;
+  $("cards").innerHTML = list.map(cardHtml).join("");
+  $("cards-empty").style.display = list.length ? "none" : "";
+}
+function paint(j) { STATE = j; renderStats(); renderCards(); }
+
+async function load() {
+  try { paint(await post("/state", {})); } catch (e) { /* 下次再试 */ }
+  if (STATE && STATE.config) {
+    if (!$("q-steps").value) $("q-steps").value = STATE.config.maxSteps;
+    if (!$("q-task").dataset.touched) { $("q-model").value = STATE.config.defaultModel || $("q-model").value; }
+  }
+}
+function fillModels(select, cfg) {
+  if (!STATE) return;
+  const opts = (STATE.models || []).map((m) => '<option value="' + esc(m.id) + '">' + esc(m.name) + ' (' + esc(m.id) + ')</option>');
+  opts.push('<option value="doubao">豆包（桌面端 CDP）</option>');
+  select.innerHTML = opts.join("");
+  if (cfg && cfg.defaultModel) select.value = cfg.defaultModel;
+}
+
+// 运行页控件
+$("q-go").onclick = async () => {
+  const task = $("q-task").value.trim();
+  if (!task) { $("q-msg").textContent = "先写任务说明"; return; }
+  const body = { task, model: $("q-model").value, mode: $("q-mode").value, max_steps: Number($("q-steps").value) || undefined };
+  $("q-go").disabled = true;
+  $("q-msg").textContent = "已提交…";
+  try {
+    const j = await post("/run", body);
+    if (!j.ok) { $("q-msg").textContent = "失败：" + (j.error || "未知"); return; }
+    $("q-msg").textContent = "运行 " + j.id + "（" + j.model + "）";
+    SELECTED = j.id;
+    await load();
+    $("q-proc").hidden = false;
+    watchProc(j.id, $("q-proc"), () => load());
+  } catch (e) { $("q-msg").textContent = "失败：" + e.message; }
+  finally { $("q-go").disabled = false; }
+};
+$("filters").onclick = (ev) => {
+  const b = ev.target.closest("button[data-f]");
+  if (b) { FILTER = b.dataset.f; document.querySelectorAll("#filters button[data-f]").forEach((x) => x.classList.toggle("on", x === b)); renderCards(); return; }
+  if (ev.target.id === "clear-done") {
+    post("/clear-finished", {}).then(() => load()).catch(() => {});
+  }
+};
+$("cards").onclick = async (ev) => {
+  const stop = ev.target.closest("button[data-stop]");
+  if (stop) { stop.disabled = true; await post("/stop", { id: stop.dataset.stop }).catch(() => {}); await load(); return; }
+  const del = ev.target.closest("button[data-del]");
+  if (del) {
+    if (!confirm("删掉这条运行记录（含过程轨迹）？")) return;
+    del.disabled = true; await post("/delete", { id: del.dataset.del }).catch(() => {}); if (SELECTED === del.dataset.del) SELECTED = null; await load(); return;
+  }
+  const open = ev.target.closest("button[data-open]");
+  if (open) { selectCard(open.dataset.open); return; }
+  const card = ev.target.closest(".card");
+  if (card) selectCard(card.dataset.card);
+};
+let procBox = null;
+function ensureProcBox() {
+  if (!procBox) { procBox = document.createElement("div"); procBox.className = "proc"; procBox.id = "card-proc"; }
+  return procBox;
+}
+function selectCard(id) {
+  SELECTED = id;
+  renderCards();
+  const card = document.querySelector('[data-card="' + id + '"]');
+  if (!card) return;
+  const box = ensureProcBox();
+  card.appendChild(box);
+  box.hidden = false;
+  watchProc(id, box, null);
+}
+const EV_LABEL = { step: "模型", tool: "工具", created: "创建", start: "开始", end: "结束", error: "错误", step_error: "模型出错", interrupted: "中断", queued_done: "排队结束", abort: "中止", fallback: "回退" };
+function renderEvents(events) {
+  return events.map((e) => {
+    const time = new Date(e.at || Date.now()).toLocaleTimeString();
+    if (e.type === "step") {
+      const calls = (e.calls || []).map((c) => '<span class="pill">' + esc(c.name) + '</span>').join("");
+      return '<div class="ev"><div class="hd">[' + time + '] 第 ' + esc(e.step) + ' 步 · ' + esc(e.ms != null ? fmtMs(e.ms) : "") + (e.finish ? " · " + esc(e.finish) : "") + '</div>'
+        + (e.text ? '<div>' + esc(e.text) + '</div>' : "")
+        + (calls ? '<div class="args">调用：' + calls + '</div>' : "") + '</div>';
+    }
+    if (e.type === "tool") {
+      return '<div class="ev' + (e.ok ? "" : " err") + '"><div class="hd">[' + time + '] 工具 ' + esc(e.name) + ' · ' + (e.ok ? "ok" : "失败") + ' · ' + esc(fmtMs(e.ms)) + '</div>'
+        + '<div class="args">参数：' + esc(e.args || "") + '</div>'
+        + '<div class="args">结果：' + esc(e.result || "") + (e.truncated ? "（已截断）" : "") + '</div></div>';
+    }
+    if (e.type === "end") {
+      return '<div class="ev"><div class="hd">[' + time + '] 结束：' + esc(ST[e.status] || e.status) + (e.ms != null ? " · " + esc(fmtMs(e.ms)) : "") + (e.steps != null ? " · " + esc(e.steps) + " 步" : "") + '</div></div>';
+    }
+    if (e.type === "error") return '<div class="ev err"><div class="hd">[' + time + '] 错误：' + esc(e.note || e.error || "") + '</div></div>';
+    return '<div class="ev"><div class="hd">[' + time + '] ' + esc(EV_LABEL[e.type] || e.type) + (e.note ? "：" + esc(e.note) : "") + (e.task ? "：" + esc(e.task) : "") + (e.model ? " · " + esc(e.model) : "") + '</div></div>';
+  }).join("");
+}
+async function watchProc(id, box, onDone) {
+  if (PROC_TIMER) { clearInterval(PROC_TIMER); PROC_TIMER = null; }
+  let offset = 0;
+  const buf = [];
+  const tick = async () => {
+    try {
+      const r = await post("/events", { id, offset, limit: 200 });
+      if (!r.ok) return;
+      if (Array.isArray(r.events) && r.events.length) { buf.push(...r.events); offset = r.next; }
+      box.innerHTML = renderEvents(buf) || '<span class="tip">还没有事件</span>';
+      if (!r.active) { clearInterval(PROC_TIMER); PROC_TIMER = null; if (onDone) onDone(); }
+    } catch (e) { /* 忽略单次失败 */ }
+  };
+  await tick();
+  PROC_TIMER = setInterval(tick, 1400);
+}
+
+// 豆包
+$("db-start").onclick = async () => {
+  $("db-start").disabled = true; $("db-msg").textContent = "正在拉起豆包…";
+  try {
+    const j = await post("/doubao/start", {});
+    $("db-msg").textContent = j.ok ? (j.already ? "豆包已经在跑了" : "已拉起（" + fmtMs(j.ms) + "）") : ("失败：" + (j.error || "") + (j.hint ? " —— " + j.hint : ""));
+    await load();
+  } catch (e) { $("db-msg").textContent = "失败：" + e.message; }
+  finally { $("db-start").disabled = false; }
+};
+$("db-checkin").onclick = async () => {
+  $("db-checkin").disabled = true; $("db-msg").textContent = "正在签到…";
+  try {
+    const j = await post("/doubao/checkin", { claim: true });
+    $("db-msg").textContent = j.ok ? ("签到：" + (j.checked_in ? "已签" : "未签") + "，连续 " + (j.continuous_days || 0) + " 天，+" + (j.reward_amount || 0) + " 额度，累计 " + (j.total_points || 0)) : ("失败：" + (j.error || ""));
+    await load();
+  } catch (e) { $("db-msg").textContent = "失败：" + e.message; }
+  finally { $("db-checkin").disabled = false; }
+};
+
+// 设置
+function fillSettings() {
+  if (!STATE || !STATE.config) return;
+  const c = STATE.config;
+  fillModels($("s-default"), c);
+  const mc = $("s-models-count"); if (mc) mc.textContent = (STATE.models || []).length ? ("当前 WL 可用对话模型：" + (STATE.models || []).length + " 个") : "WL 模型服务里现在没有可调用的对话模型";
+  $("s-fallback").value = (c.fallbackModels || []).join("\\n");
+  $("s-steps").value = c.maxSteps; $("s-timeout").value = c.timeoutSec; $("s-out").value = c.maxOutputBytes;
+  $("s-mode").value = c.defaultMode; $("s-conc").value = c.maxConcurrent; $("s-runs").value = c.maxRuns;
+  $("s-roots").value = (c.allowedRoots || []).join("\\n");
+  $("s-prompt").value = c.systemPrompt || "";
+  document.querySelectorAll("[data-tool]").forEach((el) => { el.checked = (c.allowedTools || []).includes(el.value); });
+  const d = c.doubao || {};
+  $("s-db-exe").value = d.exePath || ""; $("s-db-port").value = d.port || 9223;
+  $("s-db-auto").checked = d.autoStart !== false; $("s-db-checkin").checked = d.autoCheckin === true;
+  $("s-db-time").value = d.checkinTime || "08:00";
+  fillModels($("q-model"), c);
+  $("q-mode").value = c.defaultMode;
+  $("q-steps").value = c.maxSteps;
+}
+$("s-save").onclick = async () => {
+  const tools = [...document.querySelectorAll("[data-tool]")].filter((el) => el.checked).map((el) => el.value);
+  const body = {
+    defaultModel: $("s-default").value,
+    fallbackModels: $("s-fallback").value.split(/[\\n,]/).map((s) => s.trim()).filter(Boolean),
+    maxSteps: Number($("s-steps").value), timeoutSec: Number($("s-timeout").value), maxOutputBytes: Number($("s-out").value),
+    defaultMode: $("s-mode").value, allowedRoots: $("s-roots").value.split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean),
+    maxConcurrent: Number($("s-conc").value), maxRuns: Number($("s-runs").value),
+    allowedTools: tools, systemPrompt: $("s-prompt").value,
+    doubao: { exePath: $("s-db-exe").value, port: Number($("s-db-port").value), autoStart: $("s-db-auto").checked, autoCheckin: $("s-db-checkin").checked, checkinTime: $("s-db-time").value },
+  };
+  $("s-save").disabled = true;
+  try {
+    const j = await post("/settings", body);
+    if (j.ok) { $("s-msg").textContent = "已保存"; await load(); fillSettings(); }
+    else $("s-msg").textContent = "保存失败：" + ((j.errors || []).join("；") || j.error || "未知");
+  } catch (e) { $("s-msg").textContent = "保存失败：" + e.message; }
+  finally { $("s-save").disabled = false; }
+};
+$("s-reset").onclick = async () => {
+  if (!confirm("恢复默认设置（模型、步数、工具集、豆包路径都会回到默认）？")) return;
+  try { const j = await post("/settings", { maxSteps: 12, timeoutSec: 300, maxOutputBytes: 16000, defaultMode: "read-only", maxConcurrent: 2, maxRuns: 50, allowedTools: ["hands_list","hands_read","hands_write","hands_run","hands_node"], allowedRoots: [], fallbackModels: [], systemPrompt: "", doubao: { exePath: "G:\\\\Doubao\\\\app\\\\Doubao.exe", port: 9223, autoStart: true, autoCheckin: false, checkinTime: "08:00" } });
+    $("s-msg").textContent = j.ok ? "已恢复默认（默认模型保留）" : ("失败：" + ((j.errors || []).join("；") || j.error || ""));
+    await load(); fillSettings();
+  } catch (e) { $("s-msg").textContent = "失败：" + e.message; }
+};
+
+load().then(() => { fillSettings(); });
+TIMER = setInterval(() => { load(); }, 1800);
+</script>
+</body></html>`;
+}

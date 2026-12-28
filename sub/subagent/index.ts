@@ -1,0 +1,763 @@
+/*! WhaleLife「子代理」子插件 · 入口：注册工具与接口，管并发、排队、运行记录与过程轨迹。
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import type { Context } from "whalelife";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { mkdir, readFile } from "node:fs/promises";
+import { renderRunnerPage } from "./lib/page.mjs";
+import { normalizeConfig, validateConfigInput } from "./lib/config.mjs";
+import { RunStore, newRunId, validRunId, summarize, truncateBytes } from "./lib/store.mjs";
+import { runLoop, buildSystemPrompt } from "./lib/loop.mjs";
+import { doubaoStatus, doubaoAsk, doubaoCheckin, doubaoCheckinStatus, launchDoubao } from "./lib/doubao.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DATA = join(HERE, "data");
+const RUNS_DIR = join(DATA, "runs");
+const CHECKIN_FILE = join(DATA, "checkin.json");
+const DOUBAO_MODEL_ID = "doubao";
+const CONFIG_FILE = "config.json";
+
+type Run = {
+  id: string;
+  label: string;
+  task: string;
+  model: string;
+  backend: "llm" | "doubao";
+  status: "queued" | "running" | "completed" | "failed" | "max_steps" | "aborted" | "cancelled" | "interrupted" | "timeout";
+  started: number;
+  ended?: number;
+  durationMs?: number;
+  steps: number;
+  maxSteps: number;
+  usage: { prompt: number; completion: number; total: number; cached: number };
+  text: string;
+  error?: string;
+  mode: string;
+  tools: string[];
+  truncated?: boolean;
+  origin?: string;
+};
+
+type Live = { run: Run; controller: AbortController; queue: (() => void)[] };
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export async function apply(ctx: Context) {
+  const logger = ctx.logger;
+  const store = new RunStore(RUNS_DIR, logger);
+  const live = new Map<string, Live>();
+  const sessionPerms = new Map<string, string>();
+  const autoChains = new Map<string, string[]>();
+  const queue: string[] = [];
+  let running = 0;
+  let cfg: any = normalizeConfig(null);
+
+  const reload = async () => {
+    try { cfg = normalizeConfig(await ctx.config.read(CONFIG_FILE)); }
+    catch { cfg = normalizeConfig(null); }
+  };
+  await reload();
+  await mkdir(RUNS_DIR, { recursive: true });
+
+  // 上次没跑完的记录：进程已经没了，如实标成 interrupted
+  const interrupted = await store.markInterrupted().catch(() => [] as string[]);
+  if (interrupted.length) logger.warn("子代理：把上次中断的运行标成 interrupted", { ids: interrupted });
+
+  // ── 模型 ────────────────────────────────────────────
+  const chatModels = () => {
+    try {
+      const list = ctx.models.list("chat");
+      return Array.isArray(list) ? list.filter((m: any) => m && m.callable !== false) : [];
+    } catch { return []; }
+  };
+  const modelLabel = (id: string) => {
+    if (id === DOUBAO_MODEL_ID) return "豆包（桌面端 CDP）";
+    const m = chatModels().find((x: any) => x.id === id);
+    return m ? `${m.name}（${m.id}）` : id;
+  };
+  /** 没配默认模型时的自动挑选顺序：优先便宜/免费的反代模型，挑一个 WL 里真能调的。 */
+  const AUTO_MODEL_PREFERENCE = [
+    "model_waygate_8788_minimax_m3_1_flash",
+    "model_waygate_3425_qwenwork_deepseek_flash",
+    "model_waygate_deepseek_v41_flash",
+    "model_waygate_8377_deepseek_v4_1_flash",
+    "model_waygate_hy4flash_free",
+  ];
+  /** 校验模型配置 ID：必须是可用的 chat 且 callable；doubao 走独立后端。没配时自动挑一个能用的反代模型。 */
+  const resolveModel = (wanted?: string) => {
+    const asked = typeof wanted === "string" ? wanted.trim() : "";
+    const cands = [...new Set([asked, cfg.defaultModel, ...cfg.fallbackModels].filter(Boolean))];
+    for (const id of cands) {
+      if (id === DOUBAO_MODEL_ID) return { ok: true, id, backend: "doubao" as const };
+      const hit = chatModels().find((m: any) => m.id === id);
+      if (hit) return { ok: true, id, backend: "llm" as const };
+    }
+    // 明确指定了模型却找不到 → 如实报错，不悄悄换别的
+    if (asked) return { ok: false, error: "找不到可用的模型配置：" + asked + "（要在 WL「模型服务」里存在、类型 chat 且可调用；没有就去模型服务加一个，或调 /api/model-config）" };
+    // 没指定、默认也没配 → 按偏好挑一个可用的
+    const list = chatModels();
+    const chain: string[] = [];
+    for (const id of AUTO_MODEL_PREFERENCE) {
+      if (list.some((m: any) => m.id === id)) chain.push(id);
+    }
+    for (const m of list) if (!chain.includes(m.id)) chain.push(m.id);
+    if (chain.length) return { ok: true, id: chain[0], backend: "llm" as const, auto: true, chain };
+    return { ok: false, error: "没有可用的模型：WL「模型服务」里现在没有可调用的对话模型（chat 且 openai-compatible）。请先去模型服务加一个 provider + 对话模型（或调 /api/model-config），加好再回来选；也可以把 model 设成 doubao 走豆包桌面端（不需要 WL 模型）。" };
+  };
+
+  // ── 工具清单：只把本次允许的工具给模型 ──────────────
+  const handsAvailable = () => {
+    try {
+      const list = ctx.tools.list();
+      return Array.isArray(list) ? list.map((t: any) => t?.function?.name).filter(Boolean) : [];
+    } catch { return []; }
+  };
+  /** 只读模式下永远不给写文件/跑命令的工具——模型连看都看不到，也不会执行。 */
+  const WRITE_TOOLS = ["hands_write", "hands_run", "hands_node"];
+  const toolsForMode = (names: string[], mode: string) =>
+    mode === "workspace-write" ? [...names] : names.filter((n) => !WRITE_TOOLS.includes(n));
+  const toolDefs = (names: string[]) => {
+    const all = new Map<string, any>();
+    for (const t of (ctx.tools.list() || [])) {
+      const n = t?.function?.name;
+      if (n) all.set(n, t);
+    }
+    return names.map((n) => all.get(n)).filter(Boolean);
+  };
+
+  // ── 运行生命周期 ────────────────────────────────────
+  const pushEvent = async (id: string, ev: any) => {
+    try { await store.appendEvent(id, ev); } catch { /* 轨迹写失败不影响运行 */ }
+  };
+  const saveRun = async (run: Run) => {
+    try { await store.save(run); } catch (e: any) { logger.warn("子代理：保存运行记录失败", { id: run.id, error: String(e?.message ?? e) }); }
+  };
+  const updateRun = async (run: Run) => { await saveRun(run); };
+
+  const pump = () => {
+    while (running < cfg.maxConcurrent && queue.length) {
+      const id = queue.shift()!;
+      const slot = live.get(id);
+      if (!slot || slot.run.status !== "queued") continue;
+      running += 1;
+      startRun(slot, sessionPerms.get(id)).catch((e) => logger.error("子代理：启动运行失败", { id, error: String(e?.message ?? e) }));
+    }
+  };
+
+  const startRun = async (slot: Live, sessionPerm?: string) => {
+    const { run, controller } = slot;
+    run.status = "running";
+    run.started = Date.now();
+    await updateRun(run);
+    await pushEvent(run.id, { at: Date.now(), type: "queued_done", note: "开始执行" });
+
+    const effectiveTools = toolsForMode(run.tools, run.mode);
+    const defs = toolDefs(effectiveTools);
+    const missing = effectiveTools.filter((n) => !handsAvailable().includes(n));
+    if (missing.length) {
+      const msg = `「手」插件不可用：缺少工具 ${missing.join("、")}。请先启用「手（hands）」插件，或在设置里把本次的工具清单改掉。`;
+      run.status = "failed";
+      run.error = msg;
+      run.ended = Date.now();
+      run.durationMs = run.ended - run.started;
+      await updateRun(run);
+      await pushEvent(run.id, { at: Date.now(), type: "error", note: msg });
+      finish(slot);
+      return;
+    }
+
+    const deadline = cfg.timeoutSec > 0 ? Date.now() + cfg.timeoutSec * 1000 : 0;
+    const systemPrompt = buildSystemPrompt(cfg.systemPrompt, { mode: run.mode, roots: cfg.allowedRoots });
+
+    try {
+      if (run.backend === "doubao") {
+        // 豆包后端：一问一答，不带工具
+        const out = await doubaoAsk({ port: cfg.doubao.port, prompt: run.task, timeoutMs: cfg.timeoutSec * 1000 });
+        run.steps = 1;
+        run.text = out.text;
+        run.status = "completed";
+        await pushEvent(run.id, { at: Date.now(), type: "step", step: 1, ms: out.ms, text: summarize(out.text, 240), finish: "stop", calls: [], usage: { prompt: 0, completion: 0, total: 0 } });
+      } else {
+        // 模型回退链：本次的模型 + 设置里的备用模型（去重、去掉不可用的）
+        const autoChain = autoChains.get(run.id) || [];
+        const chain = [...new Set([run.model, ...autoChain, ...cfg.fallbackModels].filter(Boolean))]
+          .filter((id) => id === run.model || chatModels().some((m: any) => m.id === id));
+        let res: any = null;
+        const failedModels: string[] = [];
+        for (let ci = 0; ci < Math.max(1, chain.length); ci++) {
+          const modelId = chain[ci] || run.model;
+          const attempt = await runLoop({
+            chat: (opts: any) => ctx.llm.chat(opts),
+            toolDefs: defs,
+            task: run.task,
+            systemPrompt,
+            model: modelId,
+            maxSteps: run.maxSteps,
+            maxOutputBytes: cfg.maxOutputBytes,
+            deadline,
+            signal: controller.signal,
+            onEvent: (ev: any) => { void pushEvent(run.id, ev); },
+            callTool: async (name: string, args: any) => {
+              // 只读模式兜底：模型就算自己编出写工具也不执行
+              if (run.mode !== "workspace-write" && WRITE_TOOLS.includes(name)) {
+                return { ok: false, result: `当前是只读模式，不允许调用 ${name}。要写文件/跑命令请在派活时给 mode="workspace-write"。` };
+              }
+              // 走宿主工具：permission 用主会话的权限档，危险级交给宿主判定
+              const perm = (sessionPerm || "ask") as any;
+              return await ctx.tools.call(name, args, { permission: perm } as any);
+            },
+          });
+          res = attempt;
+          run.model = modelId;
+          // 只有「模型调用失败」且还有下一个才回退；已产出文本/工具步骤的不重试
+          const retryable = attempt.status === "failed" && attempt.steps === 0 && !attempt.text;
+          if (retryable && ci + 1 < chain.length) {
+            failedModels.push(modelId + "：" + String(attempt.error || "失败").slice(0, 120));
+            await pushEvent(run.id, { at: Date.now(), type: "fallback", note: `${modelId} 失败（${String(attempt.error || "").slice(0, 120)}），换下一个模型 ${chain[ci + 1]}`, from: modelId, to: chain[ci + 1] });
+            continue;
+          }
+          if (failedModels.length) run.error = "备用模型回退：" + failedModels.join("; ") + "；最终用 " + modelId + (attempt.ok ? "" : "（也失败：" + String(attempt.error || "").slice(0, 200) + "）");
+          break;
+        }
+        if (!res) res = { ok: false, status: "failed", text: "", steps: 0, usage: run.usage, error: "没有可用模型" };
+        run.steps = res.steps;
+        run.usage = res.usage;
+        run.text = truncateBytes(res.text || "", cfg.maxOutputBytes).text;
+        run.error = res.ok ? undefined : res.error;
+        run.truncated = res.truncated;
+        run.status = res.status as Run["status"];
+        if (run.truncated) run.error = (run.error ? run.error + "；" : "") + "模型输出被截断（finish_reason=length）";
+      }
+    } catch (error: any) {
+      run.status = controller.signal.aborted ? "cancelled" : "failed";
+      run.error = String(error?.message ?? error);
+      await pushEvent(run.id, { at: Date.now(), type: "error", note: summarize(run.error, 300) });
+    } finally {
+      run.ended = Date.now();
+      run.durationMs = run.ended - run.started;
+      await updateRun(run);
+      await pushEvent(run.id, { at: Date.now(), type: "end", status: run.status, ms: run.durationMs, steps: run.steps, usage: run.usage });
+      finish(slot);
+    }
+  };
+
+  const finish = (slot: Live) => {
+    running = Math.max(0, running - 1);
+    live.delete(slot.run.id);
+    for (const fn of slot.queue.splice(0)) fn();
+    pump();
+  };
+
+  // ── 新建运行（可能直接跑，也可能排队）───────────────
+  const createRun = (args: any, origin = "", session?: any) => {
+    const task = String(args?.task ?? args?.text ?? args?.prompt ?? "").trim();
+    if (!task) return { error: "task 不能为空" };
+    if (task.length > 20000) return { error: "task 太长了（上限 20000 字）" };
+    const pick = resolveModel(args?.model);
+    if (!pick.ok) return { error: pick.error };
+    const id = newRunId();
+    const mode = args?.mode === "workspace-write" || args?.mode === "write" ? "workspace-write" : (args?.mode === "read-only" ? "read-only" : cfg.defaultMode);
+    const tools = Array.isArray(args?.tools) && args.tools.length
+      ? [...new Set(args.tools.map(String).filter((t: string) => cfg.allowedTools.includes(t) || ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node"].includes(t)))]
+      : [...cfg.allowedTools];
+    const maxSteps = Number.isFinite(Number(args?.max_steps)) ? Math.min(50, Math.max(1, Math.trunc(Number(args.max_steps)))) : cfg.maxSteps;
+    const run: Run = {
+      id,
+      label: String(args?.label ?? "").trim().slice(0, 60),
+      task,
+      model: pick.id,
+      backend: pick.backend,
+      status: "queued",
+      started: Date.now(),
+      steps: 0,
+      maxSteps,
+      usage: { prompt: 0, completion: 0, total: 0, cached: 0 },
+      text: "",
+      mode,
+      tools,
+      origin: origin || undefined,
+    };
+    const slot: Live = { run, controller: new AbortController(), queue: [] };
+    live.set(id, slot);
+    if (session?.permission) sessionPerms.set(id, String(session.permission));
+    if ((pick as any).auto && Array.isArray((pick as any).chain)) autoChains.set(id, [...(pick as any).chain]);
+    return { slot, run, pick };
+  };
+
+  const runTool = async (args: any, session: any) => {
+    const made = createRun(args, String(session?.channel || session?.origin?.platform || ""), session);
+    if ("error" in made) return { ok: false, error: made.error };
+    const { slot, run } = made as any;
+    void saveRun(run);
+    void pushEvent(run.id, { at: Date.now(), type: "created", task: summarize(run.task, 200), model: run.model, mode: run.mode, label: run.label });
+    queue.push(run.id);
+    pump();
+
+    const wait = args?.wait !== false;
+    if (!wait) {
+      return {
+        ok: true,
+        id: run.id,
+        status: live.get(run.id)?.run.status || run.status,
+        model: run.model,
+        backend: run.backend,
+        note: "异步运行中。结果不会自动发回对话，用 subagent_status（id 或不带 id）或 subagent_list 查。",
+      };
+    }
+    // 同步等结果：跟 run 对象绑定，结束后 resolve
+    const done = new Promise<void>((resolve) => {
+      slot.queue.push(resolve);
+      if (!live.has(run.id)) resolve();
+    });
+    await done;
+    const latest = (await store.list().then((rows: Run[]) => rows.find((r) => r.id === run.id))) || run;
+    return {
+      ok: latest.status === "completed",
+      id: latest.id,
+      status: latest.status,
+      model: latest.model,
+      steps: latest.steps,
+      usage: latest.usage,
+      text: latest.text,
+      error: latest.error,
+      durationMs: latest.durationMs,
+    };
+  };
+
+  // ── 注册工具 ────────────────────────────────────────
+  ctx.tools.register({
+    name: "subagent_run",
+    description: "派一个子代理：在独立上下文里用指定模型跑一件事，把最终结果交回来。适合机械活（大范围搜索、读一堆文件、整理归类、代码审查）、需要干净上下文的长调查；简单问答、要你亲自和用户来回确认的事别派。可以一次同时开多个（每个都会返回独立 id），也可以用 wait:false 异步开来后各干各的。默认只读；改文件要显式 mode=\"workspace-write\"。工具（读/写/命令）经「手」插件执行，不传则用设置里的工具清单/tools 参数覆盖。模型来自 WL「模型服务」里已启用的可调用对话模型（没有就去模型服务加一个，或 model=\"doubao\" 走豆包桌面端）。",
+    schema: {
+      type: "object",
+      properties: {
+        task: { type: "string", description: "要子代理做的具体任务，越清楚越好" },
+        label: { type: "string", description: "短标题（可选，页面显示用）" },
+        model: { type: "string", description: "模型配置 ID（可选，省略用设置里的默认模型；可用 doubao 走豆包桌面端）" },
+        max_steps: { type: "integer", description: "最多几步（默认用设置）" },
+        mode: { type: "string", description: "read-only（默认，只读）或 workspace-write（可写）" },
+        tools: { type: "array", items: { type: "string" }, description: "本次允许的工具名（可选，省略用设置里的）" },
+        wait: { type: "boolean", description: "true（默认）同步等结果；false 立刻返回 id，结果稍后自己查" },
+      },
+      required: ["task"],
+    },
+    danger: "ask",
+    async run(args: any, session: any) {
+      try {
+        const out = await runTool(args, session);
+        return JSON.stringify(out);
+      } catch (error: any) {
+        return JSON.stringify({ ok: false, error: String(error?.message ?? error) });
+      }
+    },
+  });
+
+  const runSummary = (r: Run) => ({
+    id: r.id, label: r.label, status: r.status, model: r.model, backend: r.backend, steps: r.steps, maxSteps: r.maxSteps,
+    usage: r.usage, started: r.started, ended: r.ended, durationMs: r.durationMs,
+    task: summarize(r.task, 80), error: r.error, text: r.status === "completed" ? summarize(r.text, 600) : undefined,
+  });
+
+  ctx.tools.register({
+    name: "subagent_status",
+    description: "查子代理的运行状态与结果。带 id 看某一次的进度/结果（还有最近的过程事件）；不带 id 看全部（运行中/排队在前，其余按时间倒序）和今天的花费汇总。",
+    schema: {
+      type: "object",
+      properties: { id: { type: "string", description: "运行 ID（subagent_run 返回的），省略列全部" } },
+    },
+    danger: "safe",
+    async run(args: any) {
+      await reload();
+      try {
+        if (args?.id) {
+          const id = String(args.id);
+          if (!validRunId(id)) return JSON.stringify({ ok: false, error: "运行 ID 无效" });
+          const liveSlot = live.get(id);
+          const rec = liveSlot ? { ...liveSlot.run } : (await store.list()).find((r: Run) => r.id === id);
+          if (!rec) return JSON.stringify({ ok: false, error: "没有这个运行：" + id });
+          const ev = await store.readEvents(id, { offset: 0, limit: 60 });
+          return JSON.stringify({ ok: true, run: rec, events: ev.events.slice(-40), eventsTotal: ev.total });
+        }
+        const rows = await listAll();
+        return JSON.stringify({
+          ok: true,
+          running: rows.filter((r) => r.status === "running").length,
+          queued: rows.filter((r) => r.status === "queued").length,
+          maxConcurrent: cfg.maxConcurrent,
+          today: todayStats(rows),
+          runs: rows.slice(0, 20).map(runSummary),
+        });
+      } catch (error: any) {
+        return JSON.stringify({ ok: false, error: String(error?.message ?? error) });
+      }
+    },
+  });
+
+  ctx.tools.register({
+    name: "subagent_list",
+    description: "列出最近几次子代理运行（摘要：id、状态、模型、步数、耗时、token、任务摘要）。",
+    schema: { type: "object", properties: { limit: { type: "integer", description: "最多列几条，默认 10" } } },
+    danger: "safe",
+    async run(args: any) {
+      try {
+        await reload();
+        const rows = await listAll();
+        const n = Math.min(50, Math.max(1, Number(args?.limit) || 10));
+        return JSON.stringify({ ok: true, runs: rows.slice(0, n).map(runSummary) });
+      } catch (error: any) {
+        return JSON.stringify({ ok: false, error: String(error?.message ?? error) });
+      }
+    },
+  });
+
+  ctx.tools.register({
+    name: "subagent_stop",
+    description: "停掉一个子代理：排队中的直接取消，运行中的中止（不发消息污染主对话，结果状态记为 cancelled）。",
+    schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    danger: "ask",
+    async run(args: any) {
+      try {
+        const id = String(args?.id || "");
+        if (!validRunId(id)) return JSON.stringify({ ok: false, error: "运行 ID 无效" });
+        const slot = live.get(id);
+        if (!slot) {
+          const rows = await store.list();
+          const rec = rows.find((r: Run) => r.id === id);
+          if (!rec) return JSON.stringify({ ok: false, error: "没有这个运行：" + id });
+          return JSON.stringify({ ok: false, error: "这个运行已经结束了（" + rec.status + "）" });
+        }
+        if (slot.run.status === "queued") {
+          const i = queue.indexOf(id);
+          if (i >= 0) queue.splice(i, 1);
+          slot.run.status = "cancelled";
+          slot.run.error = "排队中被取消";
+          slot.run.ended = Date.now();
+          slot.run.durationMs = slot.run.ended - slot.run.started;
+          await saveRun(slot.run);
+          await pushEvent(id, { at: Date.now(), type: "end", status: "cancelled", note: "排队中被取消" });
+          finish(slot);
+          return JSON.stringify({ ok: true, id, status: "cancelled" });
+        }
+        slot.controller.abort(new Error("用户停止"));
+        return JSON.stringify({ ok: true, id, status: "cancelling", note: "已发出取消，稍后用 subagent_status 确认" });
+      } catch (error: any) {
+        return JSON.stringify({ ok: false, error: String(error?.message ?? error) });
+      }
+    },
+  });
+
+  ctx.tools.register({
+    name: "subagent_delete",
+    description: "删掉一条已结束（完成/失败/取消）的子代理记录（连同过程轨迹）。运行中或排队中的要先 subagent_stop 或等它结束。",
+    schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    danger: "ask",
+    async run(args: any) {
+      try {
+        const id = String(args?.id || "");
+        if (!validRunId(id)) return JSON.stringify({ ok: false, error: "运行 ID 无效" });
+        const slot = live.get(id);
+        if (slot && (slot.run.status === "running" || slot.run.status === "queued")) {
+          return JSON.stringify({ ok: false, error: "这个运行还在跑/排队，先 subagent_stop 或等它结束再删" });
+        }
+        const removed = await store.remove(id);
+        return JSON.stringify({ ok: true, id, removed });
+      } catch (error: any) {
+        return JSON.stringify({ ok: false, error: String(error?.message ?? error) });
+      }
+    },
+  });
+
+  // ── 列表、统计 ──────────────────────────────────────
+  const listAll = async (): Promise<Run[]> => {
+    const rows = (await store.list()) as Run[];
+    // 运行中的内存状态优先（磁盘上的可能落后一两步）
+    return rows.map((r) => {
+      const s = live.get(r.id);
+      return s ? { ...s.run } : r;
+    }).sort((a, b) => {
+      const ra = a.status === "running" ? 0 : a.status === "queued" ? 1 : 2;
+      const rb = b.status === "running" ? 0 : b.status === "queued" ? 1 : 2;
+      return ra - rb || Number(b.started || 0) - Number(a.started || 0);
+    });
+  };
+  const todayStart = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
+  const todayStats = (rows: Run[]) => {
+    const t0 = todayStart();
+    const todays = rows.filter((r) => Number(r.started || 0) >= t0);
+    return {
+      runs: todays.length,
+      prompt: todays.reduce((s, r) => s + (Number(r.usage?.prompt) || 0), 0),
+      completion: todays.reduce((s, r) => s + (Number(r.usage?.completion) || 0), 0),
+      total: todays.reduce((s, r) => s + (Number(r.usage?.total) || 0), 0),
+      cached: todays.reduce((s, r) => s + (Number(r.usage?.cached) || 0), 0),
+    };
+  };
+
+  // ── HTTP：状态 / 列表 / 详情 / 事件 / 运行 / 停止 / 删除 / 设置 / 豆包 ──
+  const readBody = async (req: any) => {
+    let raw = "";
+    try { for await (const chunk of req) raw += chunk; } catch { return {}; }
+    if (!raw) return {};
+    try { return JSON.parse(raw); } catch { return {}; }
+  };
+  const json = (res: any, code: number, body: any) => {
+    res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  };
+
+  const doubaoProbe = async () => {
+    const st = await doubaoStatus(cfg.doubao.port);
+    return {
+      ...st,
+      exePath: cfg.doubao.exePath,
+      exeExists: !!cfg.doubao.exePath && (await import("node:fs")).existsSync(cfg.doubao.exePath),
+      autoStart: cfg.doubao.autoStart,
+      autoCheckin: cfg.doubao.autoCheckin,
+      checkinTime: cfg.doubao.checkinTime,
+    };
+  };
+
+  ctx.web.api("/plugins/buddy-credits/subagent/state", async (_req: any, res: any) => {
+    try {
+      await reload();
+      const rows = await listAll();
+      const models = chatModels().map((m: any) => ({ id: m.id, name: m.name, model: m.model }));
+      const hands = ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node"].filter((n) => handsAvailable().includes(n));
+      json(res, 200, {
+        ok: true,
+        at: Date.now(),
+        config: cfg,
+        models,
+        hands: { installed: hands.length > 0, tools: hands },
+        running: rows.filter((r) => r.status === "running").length,
+        queued: rows.filter((r) => r.status === "queued").length,
+        maxConcurrent: cfg.maxConcurrent,
+        today: todayStats(rows),
+        last: rows[0] ? { id: rows[0].id, status: rows[0].status, at: rows[0].started, label: rows[0].label, task: summarize(rows[0].task, 60) } : null,
+        doubao: await doubaoProbe(),
+        checkin: await readCheckin(),
+        runs: rows.slice(0, 30).map((r) => ({ ...r, text: undefined })),
+      });
+    } catch (error: any) {
+      json(res, 500, { ok: false, error: String(error?.message ?? error) });
+    }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/runs", async (_req: any, res: any) => {
+    try {
+      const rows = await listAll();
+      const limit = Number((await readBody(_req))?.limit) || 50;
+      json(res, 200, { ok: true, runs: rows.slice(0, Math.min(200, limit)) });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/run", async (req: any, res: any) => {
+    try {
+      const input = await readBody(req);
+      const made = createRun(input, "web", { permission: "full" });
+      if ("error" in made) return json(res, 400, { ok: false, error: made.error });
+      const { run } = made as any;
+      await saveRun(run);
+      await pushEvent(run.id, { at: Date.now(), type: "created", task: summarize(run.task, 200), model: run.model, mode: run.mode, label: run.label });
+      queue.push(run.id);
+      pump();
+      json(res, 200, { ok: true, id: run.id, status: run.status, model: run.model });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/stop", async (req: any, res: any) => {
+    try {
+      const input = await readBody(req);
+      const id = String(input?.id || "");
+      if (!validRunId(id)) return json(res, 400, { ok: false, error: "运行 ID 无效" });
+      const slot = live.get(id);
+      if (!slot) return json(res, 200, { ok: false, error: "这个运行已经结束了" });
+      if (slot.run.status === "queued") {
+        const i = queue.indexOf(id);
+        if (i >= 0) queue.splice(i, 1);
+        slot.run.status = "cancelled";
+        slot.run.error = "排队中被取消";
+        slot.run.ended = Date.now();
+        slot.run.durationMs = slot.run.ended - slot.run.started;
+        await saveRun(slot.run);
+        await pushEvent(id, { at: Date.now(), type: "end", status: "cancelled", note: "排队中被取消" });
+        finish(slot);
+        return json(res, 200, { ok: true, id, status: "cancelled" });
+      }
+      slot.controller.abort(new Error("用户停止"));
+      json(res, 200, { ok: true, id, status: "cancelling" });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/delete", async (req: any, res: any) => {
+    try {
+      const input = await readBody(req);
+      const id = String(input?.id || "");
+      if (!validRunId(id)) return json(res, 400, { ok: false, error: "运行 ID 无效" });
+      const slot = live.get(id);
+      if (slot && (slot.run.status === "running" || slot.run.status === "queued")) {
+        return json(res, 409, { ok: false, error: "这个运行还在跑/排队，先停止或等它结束" });
+      }
+      const removed = await store.remove(id);
+      json(res, 200, { ok: true, id, removed });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/clear-finished", async (_req: any, res: any) => {
+    try {
+      const rows = await listAll();
+      const keep = rows.filter((r) => r.status === "running" || r.status === "queued").map((r) => r.id);
+      let removed = 0;
+      for (const r of rows) {
+        if (keep.includes(r.id)) continue;
+        if (await store.remove(r.id)) removed += 1;
+      }
+      json(res, 200, { ok: true, removed, kept: keep.length });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/events", async (req: any, res: any) => {
+    try {
+      const input = await readBody(req);
+      const id = String(input?.id || "");
+      if (!validRunId(id)) return json(res, 400, { ok: false, error: "运行 ID 无效" });
+      const offset = Math.max(0, Number(input?.offset) || 0);
+      const limit = Math.min(500, Math.max(1, Number(input?.limit) || 200));
+      const ev = await store.readEvents(id, { offset, limit });
+      const slot = live.get(id);
+      json(res, 200, { ok: true, id, events: ev.events, next: ev.next, total: ev.total, active: !!slot, status: slot ? slot.run.status : undefined });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/runs-page", async (req: any, res: any) => {
+    try {
+      const rows = await listAll();
+      json(res, 200, { ok: true, runs: rows });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  // 设置读写
+  ctx.web.api("/plugins/buddy-credits/subagent/settings", async (req: any, res: any) => {
+    try {
+      const input = await readBody(req);
+      await reload();
+      const result = validateConfigInput(input, cfg);
+      if (!result.ok) return json(res, 400, { ok: false, errors: result.errors });
+      cfg = normalizeConfig(result.value);
+      await ctx.config.save(CONFIG_FILE, cfg);
+      json(res, 200, { ok: true, config: cfg });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  // 豆包：状态 / 起停 / 问答 / 签到
+  ctx.web.api("/plugins/buddy-credits/subagent/doubao/status", async (_req: any, res: any) => {
+    try { await reload(); json(res, 200, { ok: true, doubao: await doubaoProbe(), checkin: await readCheckin() }); }
+    catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/doubao/start", async (_req: any, res: any) => {
+    try {
+      await reload();
+      const st = await doubaoStatus(cfg.doubao.port);
+      if (st.ok) return json(res, 200, { ok: true, already: true, doubao: st });
+      const launched = await launchDoubao({ exePath: cfg.doubao.exePath, port: cfg.doubao.port });
+      if (!launched.ok) {
+        // 有豆包进程但端口没通：多半是没带 --remote-debugging-port 起的
+        return json(res, 200, { ok: false, error: launched.error, hint: `请完全退出豆包，再由插件重启；或手动执行：${cfg.doubao.exePath} --remote-debugging-port=${cfg.doubao.port}` });
+      }
+      json(res, 200, { ok: true, already: false, ms: launched.ms, doubao: await doubaoProbe() });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/doubao/ask", async (req: any, res: any) => {
+    try {
+      await reload();
+      const input = await readBody(req);
+      const prompt = String(input?.prompt || "").trim();
+      if (!prompt) return json(res, 400, { ok: false, error: "prompt 不能为空" });
+      const out = await doubaoAsk({ port: cfg.doubao.port, prompt, timeoutMs: Math.max(10000, Number(input?.timeoutMs) || 120000) });
+      json(res, 200, { ok: true, ...out });
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  ctx.web.api("/plugins/buddy-credits/subagent/doubao/checkin", async (req: any, res: any) => {
+    try {
+      await reload();
+      const input = await readBody(req);
+      const claim = input?.claim !== false;
+      const out = claim
+        ? await doubaoCheckin({ port: cfg.doubao.port, claim: true })
+        : await doubaoCheckinStatus({ port: cfg.doubao.port });
+      await saveCheckin(out);
+      json(res, 200, out);
+    } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
+  });
+
+  // 页面
+  const readCheckin = async () => {
+    try { return JSON.parse(await (await import("node:fs/promises")).readFile(CHECKIN_FILE, "utf8")); }
+    catch { return null; }
+  };
+  const saveCheckin = async (out: any) => {
+    try {
+      const fs = await import("node:fs/promises");
+      const prev = await readCheckin();
+      const at = new Date();
+      const day = at.toLocaleDateString("sv-SE");
+      const next = {
+        at: Date.now(), day, ok: !!out?.ok, checked_in: !!out?.checked_in,
+        continuous_days: out?.continuous_days ?? 0, reward_amount: out?.reward_amount ?? 0,
+        total_points: out?.total_points ?? 0, error: out?.error || "",
+        last: prev && prev.day === day ? (prev.last || prev) : { ...(out || {}) },
+      };
+      await mkdir(DATA, { recursive: true });
+      await fs.writeFile(CHECKIN_FILE, JSON.stringify(next, null, 2), "utf8");
+    } catch { /* 记录失败不影响签到结果 */ }
+  };
+
+  // ── 页面 ────────────────────────────────────────────
+  ctx.web.page("/plugins/buddy-credits/subagent/", async (_req: any, res: any) => {
+    let readme = "";
+    try { readme = await readFile(join(DATA, "..", "README.md"), "utf8"); } catch { readme = "（README.md 缺失）"; }
+    const html = renderRunnerPage({ readme });
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+    });
+    res.end(html);
+  }, { title: "子代理", settings: true, navigation: true });
+
+  // ── 自动签到（默认关；时间到且今天没签过就跑一次）──
+  const maybeAutoCheckin = async () => {
+    try {
+      await reload();
+      if (!cfg.doubao.autoCheckin) return;
+      const now = new Date();
+      const day = now.toLocaleDateString("sv-SE");
+      const prev = await readCheckin();
+      if (prev && prev.day === day && prev.checked_in) return;
+      const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      if (hhmm < cfg.doubao.checkinTime) return;
+      const st = await doubaoStatus(cfg.doubao.port);
+      if (!st.ok) return; // 豆包没开就不吵
+      const out = await doubaoCheckin({ port: cfg.doubao.port, claim: true });
+      await saveCheckin(out);
+      logger.info("豆包自动签到", { ok: out.ok, checked_in: out.checked_in, reward: out.reward_amount });
+    } catch (error: any) {
+      logger.warn("豆包自动签到失败", { error: String(error?.message ?? error) });
+    }
+  };
+  ctx.effect(() => {
+    const t = setInterval(() => { void maybeAutoCheckin(); }, 60000);
+    return () => clearInterval(t);
+  });
+
+  // 启动后 5 秒试一次自动签到（不等待）
+  ctx.effect(() => {
+    const t = setTimeout(() => { void maybeAutoCheckin(); }, 8000);
+    return () => clearTimeout(t);
+  });
+}

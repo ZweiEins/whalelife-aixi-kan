@@ -2287,7 +2287,7 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
 .urow .uv{width:130px;text-align:right;color:var(--muted);white-space:nowrap}
 </style></head><body>
 <div class="wrap">
-<div class="tabs"><button data-tab="credits" class="on">积分</button><button data-tab="accounts">账号</button><button data-tab="models">模型</button><button data-tab="usage">消耗</button></div>
+<div class="tabs"><button data-tab="credits" class="on">积分</button><button data-tab="accounts">账号</button><button data-tab="models">模型</button><button data-tab="usage">消耗</button><a class="tab link" href="#plugin:buddy-credits%2Fsubagent" style="text-decoration:none;display:inline-flex;align-items:center">子代理 →</a></div>
 <div id="viewCredits">
 <div class="top">
   <span class="tools"><button id="refresh">刷新</button><button id="checkin">签到（全部）</button></span>

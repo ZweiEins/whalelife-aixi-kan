@@ -1,0 +1,156 @@
+# 子代理（WorkBuddy 的子插件）
+
+在 **WhaleLife 进程内**用独立上下文跑一个子代理：自己组 system prompt，走 `ctx.llm.chat` 的工具循环（读文件、写文件、跑命令经「手」插件执行），到没有工具调用或步数上限时把最终文本交回主对话。
+
+主对话的工具调用因此变少、上下文不被过程污染：适合派机械活（大范围搜索、读一堆文件、整理归类、代码审查）、长调查，以及「开几个子代理各干各的」。
+
+作者：艾汐　协助者：勘　仓库：<https://github.com/ZweiEins/whalelife-aixi-kan>
+
+## 装在哪
+
+本插件是 **WorkBuddy**（`buddy-credits`）父插件的子插件，运行时完整 ID 是 `buddy-credits/subagent`：
+
+```text
+<宿主目录>/plugins/buddy-credits/
+├── plugin.yaml              # 父插件（WorkBuddy）：sub: [subagent]
+├── index.ts
+└── sub/subagent/            # 本子插件
+    ├── plugin.yaml          # id: subagent
+    ├── index.ts             # 工具 + 接口 + 并发/排队/记录/自动签到
+    ├── lib/                 # config / store / loop / doubao / page（纯 JS）
+    ├── data/                # config.json / runs/ / checkin.json
+    ├── test/selftest.mjs    # 离线自测
+    └── README.md            # 本文件
+```
+
+控制台在「插件管理 → WorkBuddy」里，顶部页签会多出「子代理」；页面路径 `/plugins/buddy-credits/subagent/`。页签：**运行 / 设置 / 接入说明**。
+
+## 和「无头代理」（agents）的区别
+
+| | 无头代理（agents） | 子代理（subagent） |
+|---|---|---|
+| 在哪跑 | 起外部 CLI/HTTP（codex exec / dsh headless / opencode …） | WL 进程内，`ctx.llm.chat` + 工具循环 |
+| 上下文 | 外部代理自己的 | 子代理自己的（独立，不带人格/记忆） |
+| 用谁的额度 | 那个 CLI 自己的登录态 | WL 里配的模型（反代 MiniMax 8788、千问 3425、WorkBuddy 8786/8377…），或豆包桌面端 |
+| 工具 | 外部代理自带 | 「手」插件（hands）的 5 个工具，按模式/清单裁剪 |
+| 适合 | 要那个 CLI 的能力（代码编辑、沙箱、ACP） | 花反代积分、轻量派活、多个并行 |
+
+两者不冲突，可以都装。
+
+## 模型从哪来（重要）
+
+**子代理不自己配模型**，它用的是 **WhaleLife「模型服务」里已启用的对话模型**：
+
+- 要能用，WL 的模型服务里得有一个**类型 chat、可调用（openai-compatible 协议）**的模型——本地反代（MiniMax 8788、千问 3425、WorkBuddy 8786/8377…）或外部 API 都行。
+- **新增 / 移除模型在 WL 的「模型服务」页做**（加 provider + 对话模型），或者让你的 AI 调 `/api/model-config` 接口加；加好之后回子代理设置页刷新就能在下拉里选。
+- 子代理设置页的「默认模型 / 备用模型」只从 WL 可用模型里选，**不内嵌增删**（模型归 WL 管）。页面上有「打开模型服务 →」链接（`#models`）。
+- 没配任何模型时，`subagent_run` 会明确报「没有可用的模型：WL「模型服务」里现在没有可调用的对话模型……请先去模型服务加一个」，不会瞎编一个名字去调。
+- **豆包后端不需要 WL 模型**：把 `model` 设成 `doubao`（或默认模型选 `doubao`）时走豆包桌面端 CDP，不消耗反代积分，也不需要 WL 里配豆包模型。
+
+## 工具（给主对话用）
+
+| 工具 | 危险级 | 干什么 | 参数 |
+|---|---|---|---|
+| `subagent_run` | ask | 派一个子代理（同步等结果，或 `wait:false` 异步） | `task`（必填）、`label`、`model`、`max_steps`、`mode`、`tools`、`wait` |
+| `subagent_status` | safe | 看状态/结果/过程；`id` 省略列全部 + 今日花费 | `id?` |
+| `subagent_list` | safe | 列最近几次（摘要） | `limit?` |
+| `subagent_stop` | ask | 停一个（排队中的直接取消，运行中的中止） | `id` |
+| `subagent_delete` | ask | 删一条已结束记录（含轨迹） | `id` |
+
+**怎么触发**（网页对话或 QQ 私聊里直接说，不用说工具名）：
+
+- 「派个子代理去 E:\whalelife-main\plugins 看看有哪些插件，每个一句话总结」
+- 「用 MiniMax 子代理把 README 里关于反代的段落整理成清单，只读就行」
+- 「开两个子代理：A 读 A 文件，B 读 B 文件，都只读」
+- 「异步开个子代理去审这个文件，跑完我再问你」（`wait:false`，结果用 `subagent_status` / `subagent_list` 查，不会自动往主对话塞消息）
+
+**状态机**：`queued`（排队）→ `running` → `completed` / `failed` / `max_steps` / `aborted`（无进展）/ `cancelled` / `timeout` / `interrupted`（插件重载或宿主重启时把上次没跑完的标成这个）。并发上限 `maxConcurrent`（默认 2），超了排队，有空位自动开跑。
+
+**多子代理**：一次可以同时开多个，每个有独立 id 和独立上下文，互不共享。异步完成后不会自动往主对话发消息，靠 `subagent_status` / `subagent_list` 读。
+
+## 设置（`sub/subagent/data/config.json`）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `defaultModel` | 空 | 默认模型配置 ID（WL 模型服务里 type=chat 且 callable 的；或 `doubao`）。留空时自动按偏好挑一个可用的反代模型（MiniMax-M3.1-Flash → 千问 deepseek-flash → WorkBuddy → 国际版 → hy4flash-free），都不在就取第一个 chat 模型；一个都没有就报错并提示去模型服务加 |
+| `fallbackModels` | `[]` | 备用模型，按序使用 |
+| `maxSteps` | 12 | 最大步数，1–50 |
+| `timeoutSec` | 300 | 总超时，10–1800 |
+| `maxOutputBytes` | 16000 | 单次工具输出截断，1000–200000（按字节） |
+| `defaultMode` | `read-only` | 只读 / `workspace-write` |
+| `allowedRoots` | `[]` | 允许根目录（空 = 跟随 hands 的 roots 提示） |
+| `maxConcurrent` | 2 | 并发上限，1–5 |
+| `maxRuns` | 50 | 保留运行记录条数（含事件文件），1–500 |
+| `allowedTools` | 全部 5 个 | 允许子代理用的 hands 工具；只读模式会自动过滤掉写/命令类 |
+| `systemPrompt` | 空 | 自定义系统提示词（空 = 内置默认） |
+| `doubao.exePath` | `G:\Doubao\app\Doubao.exe` | 豆包可执行文件 |
+| `doubao.port` | 9223 | 调试端口 |
+| `doubao.autoStart` | true | 需要时由插件后台拉起豆包 |
+| `doubao.autoCheckin` | false | 自动签到 |
+| `doubao.checkinTime` | `08:00` | 每天时间（HH:MM） |
+
+## 权限与工具集
+
+- 默认**只读**：只给 `hands_list` / `hands_read`；写文件和跑命令的工具在只读模式下**不会**出现在给模型的清单里，就算模型自己编出来也会被拒。
+- 要写/跑命令必须在派活时显式 `mode="workspace-write"`（或在设置里改默认模式）。
+- 所有文件/命令都经**「手」（hands）插件**执行，受 hands 的 `roots` 限制。子代理不重写一套读写/pwsh。
+- 可以按需裁剪 `allowedTools` / `tools` 参数（如只给只读三件套）。
+- `subagent_run` / `stop` / `delete` 是 `ask`；`status` / `list` 是 `safe`。子代理调 hands 工具的 permission 沿用主会话的权限档，由 WL 的权限机制判定。
+
+## 可选依赖：手（hands）
+
+本插件**不硬依赖** hands（`depends` 里没写它）。它运行时探测 `ctx.tools.list()`：
+
+- **装了** → 子代理能用 `hands_list / hands_read / hands_write / hands_run / hands_node`。
+- **没装 / 没启用** → `subagent_run` 如实报「「手」插件不可用：缺少工具 hands_list…」，不会退回内置的文件/pwsh。
+
+hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组件**：
+
+- 名称：手（hands） v0.2.9+（最新 Release v0.2.10）
+- 作者：SSSSmallSlimeSmile
+- 仓库：<https://github.com/SSSSmallSlimeSmile/whalelife-plugin-hands>
+- 本机装的是 v0.2.9：<https://github.com/SSSSmallSlimeSmile/whalelife-plugin-hands/releases/tag/v0.2.9>
+
+## 豆包桌面端后端（CDP）
+
+- 设置里把默认模型或 `model` 参数设成 `doubao`，子代理就不走 `ctx.llm.chat`，而是把任务通过 CDP 丢给豆包桌面端，等回复当最终文本（**一问一答，不带工具**；不花反代积分，不需要 WL 模型）。
+- 豆包必须带 `--remote-debugging-port=9223` 启动；插件能检测 9223 通不通、有没有对话页，也能点「启动豆包（后台）」用 `Start-Process -WindowStyle Minimized` 带端口拉起（**后台/最小化能跑，不抢焦点**）。
+- 插件里的桥优化了等待：轮询 100ms + 文本稳定 500ms 就返回（原版 1500ms 轮询 + 连续两轮稳定 ≈ 4.5 秒）；实测 2.2 秒 vs 原版 5.3 秒（本机）。
+- 豆包签到走页面同源接口：`POST /alice/ug/campaign/landing/checkin`（scene=default），返回 `checked_in / continuous_days / reward_amount`；额度记录读 `/alice/ug/campaign/quotas/records/`。都在页面里 fetch（cookie 由豆包自己带，不外传）。面板有豆包卡片：状态、启动、一键签到、自动签到（可选）。
+
+## 运行记录与过程轨迹
+
+- `data/runs/<id>.json`：一次运行（状态、模型、步数、耗时、token、任务摘要、最终文本/错误）。
+- `data/runs/<id>.events.jsonl`：过程轨迹（每步模型文字摘要、工具名、参数摘要、结果摘要、耗时、token）。
+- 保留 `maxRuns` 条（默认 50），超了删最旧的**已结束**记录；运行中/排队中不动。删除只动 `data/runs` 下对应的两个文件。
+- 过程里可能含敏感内容：只存**摘要**（模型文字 240 字、参数 200 字、结果 400 字、单步输出按 `maxOutputBytes` 截断），不写完整正文。
+- 页面「子代理」卡片区：每个运行一张卡，显示 label/任务摘要、状态徽章、模型、步数进度、耗时、token；展开看过程轨迹（1.4 秒轮询增量拉取，运行中自动刷新，结束停）。
+- **没有用 SSE**：WL 的 `ctx.web.page` 能处理流式响应，但插件 HTTP 桥会等处理器返回（`plugin-http-bridge` 不把 SSE 增量转出去），所以用轮询（1.4 秒），且不密集。
+
+## 已知限制
+
+- 独立上下文：不带人格、不带记忆；每步都会把任务与工具结果发给所选模型。
+- 到步数上限 / 总超时 / 连续 3 次完全相同的工具调用（判定没进展）会中止并说明。
+- 豆包后端是一问一答，不带工具；豆包的窗口后台/最小化能跑。
+- 重载插件或重启宿主时，上次没跑完的 `running` / `queued` 会被标成 `interrupted`（不会自动续跑）。
+- 豆包桌面端没开或没带调试端口时，豆包相关功能会给出明确错误提示。
+
+## 离线自测
+
+```text
+node sub/subagent/test/selftest.mjs
+```
+
+不联网、不碰宿主、不调真实模型；覆盖配置归一化与校验、模型循环（成功/步数上限/未知工具/重复调用中止/取消/超时/截断）、运行记录落盘与清理与中断标记。当前 **21 项通过，0 项失败**。
+
+## 隐私
+
+只把任务内容发给所选的模型（WL 模型服务里的反代模型，或本机豆包桌面端）。不写密钥到代码或日志；豆包走本机 CDP，cookie 不经过插件进程。插件不联网拉额外东西。
+
+## 免责声明
+
+本插件通过本地反代和第三方平台（豆包桌面端、MiniMax、千问办公等）的登录态工作，用的不是各家的官方公开 API，随时可能因为上游改接口或风控而失效。它仅供个人学习、自用和体验，请遵守各平台的用户条款，由此产生的账号限流、封禁或数据变化，作者不承担责任。插件按原样提供，不保证任何功能的可用性和持续性；使用前请自行评估风险。
+
+## 许可见
+
+AGPL-3.0-only，与 WhaleLife 主干一致。见 [LICENSE](LICENSE) 与 [LICENSE-ADDITIONAL](LICENSE-ADDITIONAL)。

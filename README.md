@@ -145,6 +145,12 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.20
+
+- 新增子插件 **子代理**（`buddy-credits/subagent`，页面 `/plugins/buddy-credits/subagent/`）：在 WL 进程内用独立上下文跑模型工具循环（文件/命令经「手」插件执行），把最终结果交回主对话。工具 `subagent_run` / `subagent_status` / `subagent_list` / `subagent_stop` / `subagent_delete`。父插件 `plugin.yaml` 加了 `sub: [subagent]` 与 `console.groupChildren: true`，控制台在 WorkBuddy 里多一个「子代理」页签。
+- 子代理默认只读（只给 `hands_list`/`hands_read`）、`workspace-write` 才给写/命令；多并发排队；运行记录与过程轨迹落 `sub/subagent/data/runs/`；支持豆包桌面端 CDP 一问一答与每日签到。详见 `sub/subagent/README.md`。
+- 模型来自 WL「模型服务」里已启用的可调用对话模型（子代理不自己配模型）；`fallbackModels` 在模型调用失败时会实时回退。
+
 ### 0.1.19
 
 - MiniMax 也能一键起停反代了：MiniMax 卡片右上角多了「反代 8788 在线/离线」按钮，状态接口 `state.minimaxRelay` 带端口、在线、有没有找到 waygate-mmcode 入口、有没有登录态；页面顶部离线时也会红条提示。
