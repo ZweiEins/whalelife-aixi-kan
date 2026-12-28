@@ -218,6 +218,8 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
 const $ = (id) => document.getElementById(id);
 const API = "/plugins/buddy-credits/subagent";
 let STATE = null, SELECTED = null, FILTER = "all", TIMER = null, PROC_TIMER = null;
+// 卡片里的「过程」框是常驻节点：1.8s 轮询重绘 cards 时不能重新建它，否则展开的过程会被缩回去
+let procBox = null;
 const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const fmtMs = (ms) => ms == null ? "—" : (ms < 1000 ? Math.round(ms) + "ms" : (ms < 60000 ? (ms / 1000).toFixed(1) + "s" : Math.floor(ms / 60000) + "m" + Math.round((ms % 60000) / 1000) + "s"));
 const fmtK = (n) => n == null ? "0" : (n >= 10000 ? (n / 1000).toFixed(1) + "k" : String(n));
@@ -291,6 +293,17 @@ function renderCards() {
   if (FILTER === "failed") list = failed;
   $("cards").innerHTML = list.map(cardHtml).join("");
   $("cards-empty").style.display = list.length ? "none" : "";
+  // 轮询 1.8 秒会重绘 cards；过程框是常驻节点，重绘后挂回选中的卡片，展开状态不丢。
+  if (procBox) {
+    const card = SELECTED ? $("cards").querySelector('[data-card="' + SELECTED + '"]') : null;
+    if (card) {
+      if (procBox.parentNode !== card) card.appendChild(procBox);   // 已在卡里就别再移动（会复位滚动）
+      procBox.hidden = false;
+    } else {
+      procBox.hidden = true;
+      if (procBox.parentNode) procBox.parentNode.removeChild(procBox);
+    }
+  }
 }
 function paint(j) { STATE = j; renderStats(); renderCards(); }
 
@@ -403,19 +416,14 @@ $("cards").onclick = async (ev) => {
   const card = ev.target.closest(".card");
   if (card) selectCard(card.dataset.card);
 };
-let procBox = null;
 function ensureProcBox() {
   if (!procBox) { procBox = document.createElement("div"); procBox.className = "proc"; procBox.id = "card-proc"; }
   return procBox;
 }
 function selectCard(id) {
   SELECTED = id;
-  renderCards();
-  const card = document.querySelector('[data-card="' + id + '"]');
-  if (!card) return;
+  renderCards();                       // 里面已经把 procBox 挂回这张卡了
   const box = ensureProcBox();
-  card.appendChild(box);
-  box.hidden = false;
   watchProc(id, box, null);
 }
 const EV_LABEL = { step: "模型", tool: "工具", created: "创建", start: "开始", end: "结束", error: "错误", step_error: "模型出错", interrupted: "中断", queued_done: "排队结束", abort: "中止", fallback: "回退" };
@@ -444,12 +452,21 @@ async function watchProc(id, box, onDone) {
   if (PROC_TIMER) { clearInterval(PROC_TIMER); PROC_TIMER = null; }
   let offset = 0;
   const buf = [];
+  let syncKey = "";     // 上次渲染的 (事件数 + 最后一条时间)：没变就不重写 innerHTML
   const tick = async () => {
     try {
       const r = await post("/events", { id, offset, limit: 200 });
       if (!r.ok) return;
       if (Array.isArray(r.events) && r.events.length) { buf.push(...r.events); offset = r.next; }
-      box.innerHTML = renderEvents(buf) || '<span class="tip">还没有事件</span>';
+      const last = buf.length ? (buf[buf.length - 1].at || 0) : 0;
+      const key = buf.length + ":" + last;
+      if (key !== syncKey) {
+        syncKey = key;
+        const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 40;   // 原本贴底就继续贴底
+        const keep = box.scrollTop;
+        box.innerHTML = renderEvents(buf) || '<span class="tip">还没有事件</span>';
+        box.scrollTop = stick ? box.scrollHeight : keep;
+      }
       if (!r.active) { clearInterval(PROC_TIMER); PROC_TIMER = null; if (onDone) onDone(); }
     } catch (e) { /* 忽略单次失败 */ }
   };
