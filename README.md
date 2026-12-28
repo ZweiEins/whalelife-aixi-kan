@@ -145,6 +145,13 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.21
+
+- **修 MiniMax 反复要重新登录（invalid_grant）**：根因是 refresh token 一次性轮换却在两处各刷各的（插件自己 POST oauth2/token 写 credential.json；waygate-mmcode 的 TokenManager 把凭证缓存在内存里 `this.cached ?? readSavedCredential()`，从不再读盘）。谁先用旧 refresh 刷，另一边就作废 → 8788 502 invalid_grant，手动 stop→start 才好。
+- 现在**插件不再自己刷新、也不再写 credential.json**：读盘拿 accessToken 直接用；快过期 / 401 时走「协调刷新」——停掉 8788 → 跑官方 `waygate-mmcode credits --json`（它内部 TokenManager 独占刷新并写回）→ 再启动 8788 让它重读凭证 → 重试一次。同一时刻只允许一个协调刷新；停止前记下原 relay 意图，刷新完照原样恢复。
+- MiniMax 重新登录写回新凭证后，自动重启 8788 让它重读（不再需要手动 stop→start）。
+- 实测：把 `credential.json` 的 `expiresAt` 改成 30 秒后触发 4 轮协调刷新，每轮 refresh token 都正常轮换、查询 200、8788 自动回到在线（约 9.3 秒/轮，其中含停 8788 与 CLI 刷新）；刷新后立刻用 8788 聊天返回 200（不再是 502 invalid_grant）；WL 子里程碑子代理用 MiniMax-M3.1-Flash 也正常出话。`state.minimaxRelay` 新增 `tokenLeftMinutes` 与 `refreshMode`。
+
 ### 0.1.20
 
 - 新增子插件 **子代理**（`buddy-credits/subagent`，页面 `/plugins/buddy-credits/subagent/`）：在 WL 进程内用独立上下文跑模型工具循环（文件/命令经「手」插件执行），把最终结果交回主对话。工具 `subagent_run` / `subagent_status` / `subagent_list` / `subagent_stop` / `subagent_delete`。父插件 `plugin.yaml` 加了 `sub: [subagent]` 与 `console.groupChildren: true`，控制台在 WorkBuddy 里多一个「子代理」页签。

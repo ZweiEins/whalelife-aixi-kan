@@ -451,49 +451,90 @@ function mmcodeAuth() {
   } catch { return null; }
 }
 
-/** MiniMax Code OAuth：和 waygate-mmcode 同一个公开 client。access 过期前 2 分钟(或已被拒)就拿 refresh_token 换新的，refresh 是一次性的，换完必须写回 credential.json。 */
-const MMCODE_TOKEN_URL = "https://account.minimax.cn/oauth2/token";
+/** MiniMax Code OAuth 刷新 —— 插件不再自己刷新（2026-12-29 修）。
+ *
+ * 根因：refresh token 是一次性轮换，原来有两方各持一份缓存、各刷各的、都写同一个 credential.json：
+ *   1) 这里（插件）在快过期 / 401 时自己 POST account.minimax.cn/oauth2/token 并写回文件；
+ *   2) waygate-mmcode 的 MinimaxTokenManager 把凭证缓存进 this.cached，accessToken() 里
+ *      `const cred = this.cached ?? readSavedCredential()` —— 它从不再读盘，感知不到插件已轮换。
+ * 谁先用旧 refresh token 去刷，另一边的 refresh token 就作废 → 8788 之后 502 invalid_grant，
+ * 手动 stop→start（新进程重新 readSavedCredential）才好。
+ *
+ * 现在：**只有一个刷新方** —— 8788 里的 waygate-mmcode（或它的 CLI）。
+ * 插件只做「读凭证 → 用当前 accessToken 打上游 → 过期/被拒时走协调刷新」：
+ *   · 停掉 8788（stopMinimaxRelay）；
+ *   · 跑一次官方 `waygate-mmcode credits --json`（它内部 MinimaxTokenManager 独占刷新并写回文件）；
+ *   · 重新启动 8788（它新进程会 readSavedCredential 拿到新 token）；
+ *   · 再读盘拿新 accessToken 打上游。
+ * 全程插件不写 credential.json，不碰 refresh token。同一时刻只允许一个协调刷新（单飞）。
+ */
 const MMCODE_REFRESH_MARGIN_MS = 120_000;
 let mmcodeRefreshInFlight: Promise<any> | null = null;
-async function mmcodeRefreshToken() {
+
+/** 用当前 accessToken 直接打 MiniMax 上游（只读）。 */
+async function mmcodeUpstream(path: string, opts: any = {}, token?: string): Promise<any> {
+  const a = mmcodeAuth();
+  const t = token || a?.accessToken;
+  if (!t) return { ok: false, error: "没找到 MiniMax Code 登录态（~/.waygate/mmcode）", status: 0 };
+  try {
+    const res = await fetch(MMCODE_API + path, {
+      ...opts,
+      headers: {
+        Accept: "application/json",
+        Authorization: "Bearer " + t,
+        ...(opts.method === "POST" ? { "Content-Type": "application/json" } : {}),
+        ...(opts.headers || {}),
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text();
+    let body: any = null;
+    try { body = text ? JSON.parse(text) : null; } catch { body = null; }
+    return { ok: res.ok, status: res.status, body, raw: text.slice(0, 200) };
+  } catch (e: any) {
+    return { ok: false, status: 0, error: "MiniMax 接口连不上：" + String(e?.message || e) };
+  }
+}
+
+/** 让 8788 里的 waygate-mmcode 用官方 CLI 抢一次刷新（唯一刷新方），然后重启 8788 让它重读凭证。 */
+async function mmcodeCoordinatedRefresh() {
   if (mmcodeRefreshInFlight) return mmcodeRefreshInFlight;
   mmcodeRefreshInFlight = (async () => {
-    const a = mmcodeAuth();
-    if (!a) return { ok: false, error: "没找到 MiniMax Code 登录态（~/.waygate/mmcode）" };
-    if (!String(a.refreshToken || "").startsWith("mmort_")) {
-      return { ok: false, error: "MiniMax 没有可用的 refresh token，重新跑一次 mmcode login" };
+    const entry = mmcodeEntry();
+    if (!entry) return { ok: false, error: "没找到 waygate-mmcode（~/.npm 全局目录里没有 waygate-mmcode/dist/index.js），先 npm i -g waygate-mmcode" };
+    const wasOnline = await probePort(MMCODE_PORT);
+    // 停止会把 relay 意图写成 false，先记下「本来开不开」，刷新完照原样恢复
+    const wantRelay = wasOnline || readRelayIntent()["minimax"] !== false;
+    const before = mmcodeAuth();
+    const beforeRefresh = String(before?.refreshToken || "");
+    // 1) 停掉 8788：这样刷新时只有官方 CLI 一个刷新方（8788 的 TokenManager 缓存也就一起清掉了）
+    const stop = await stopMinimaxRelay();
+    if (!stop.ok && !stop.already) {
+      return { ok: false, error: "协调刷新前停不掉 MiniMax 反代：" + (stop.error || "未知") };
     }
     try {
-      const form = new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: String(a.refreshToken),
-        client_id: "mcode-public",
-        scope: "agent.default",
-        audience: "agent-backend",
+      // 2) 官方 CLI：credits --json 会先过 MinimaxTokenManager.accessToken()，过期/余量不足就独占刷新并写回
+      const r = await new Promise<{ code: number; out: string; err: string }>((resolve) => {
+        execFile(process.execPath, [entry, "credits", "--json"], { windowsHide: true, timeout: 40000, maxBuffer: 1024 * 1024 },
+          (error: any, stdout: string, stderr: string) => resolve({
+            code: error ? (typeof error.code === "number" ? error.code : 1) : 0,
+            out: String(stdout || "").trim(), err: String(stderr || "").trim(),
+          }));
       });
-      const res = await fetch(MMCODE_TOKEN_URL, {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: form.toString(),
-        signal: AbortSignal.timeout(20000),
-      });
-      const raw = await res.text().catch(() => "");
-      let grant: any = null;
-      try { grant = raw ? JSON.parse(raw) : null; } catch { grant = null; }
-      if (!res.ok || !grant || typeof grant.access_token !== "string") {
-        return { ok: false, error: "MiniMax 刷新令牌失败（HTTP " + res.status + "）：" + raw.slice(0, 160) + "；重新跑一次 mmcode login" };
+      const after = mmcodeAuth();
+      const rotated = !!after && String(after.refreshToken || "") !== beforeRefresh;
+      const fresh = !!after && !!after.expiresAt && Number(after.expiresAt) > Date.now() + 60_000;
+      if (r.code !== 0 && !fresh && !rotated) {
+        // 3) 官方 CLI 失败：把 8788 按原样拉回来，错误如实报
+        if (wasOnline) await startMinimaxRelay();
+        const why = (r.err || r.out || "退出码 " + r.code).split(/\r?\n/).pop();
+        return { ok: false, error: "MiniMax 令牌刷新失败（waygate-mmcode 返回）：" + String(why || "").slice(0, 220) };
       }
-      const expiresIn = Number(grant.expires_in);
-      const next: any = {
-        ...a,
-        accessToken: grant.access_token,
-      };
-      if (Number.isFinite(expiresIn) && expiresIn > 0) next.expiresAt = Date.now() + expiresIn * 1000;
-      if (typeof grant.refresh_token === "string" && grant.refresh_token.startsWith("mmort_")) next.refreshToken = grant.refresh_token;
-      writeFileSync(MMCODE_AUTH_FILE, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
-      return { ok: true };
-    } catch (e: any) {
-      return { ok: false, error: "MiniMax 刷新令牌连不上：" + String(e?.message || e) };
+      // 4) 重新启动 8788（新进程 readSavedCredential 拿到新 token；TokenManager 的 cached 也就没了）
+      let started: any = { ok: true };
+      if (wantRelay) started = await startMinimaxRelay();
+      else setRelayIntent("minimax", false);
+      return { ok: true, rotated, started: !!started.ok, relay: started.ok ? undefined : started.error };
     } finally {
       mmcodeRefreshInFlight = null;
     }
@@ -501,50 +542,42 @@ async function mmcodeRefreshToken() {
   return mmcodeRefreshInFlight;
 }
 
+/** 只读 MiniMax 上游：先拿磁盘里的 accessToken 试；快过期 / 401 时**不自己刷新**，
+ * 而是让 8788 里的 waygate-mmcode 独占刷新（mmcodeCoordinatedRefresh → 停 8788 → 官方 CLI → 起 8788），
+ * 再读盘拿新 token 重试一次。插件全程不写 credential.json。 */
 async function minimaxFetch(path: string, opts: any = {}) {
   let a = mmcodeAuth();
   if (!a) return { ok: false, error: "没找到 MiniMax Code 登录态（~/.waygate/mmcode）" };
   let refreshed = false;
-  if (a.expiresAt && Number(a.expiresAt) - Date.now() < MMCODE_REFRESH_MARGIN_MS) {
-    const rr = await mmcodeRefreshToken();
-    if (!rr.ok) return rr;
+  const nearExpiry = !!a.expiresAt && Number(a.expiresAt) - Date.now() < MMCODE_REFRESH_MARGIN_MS;
+  if (nearExpiry) {
+    const rr = await mmcodeCoordinatedRefresh();
+    if (!rr.ok) return { ok: false, error: rr.error || "MiniMax 令牌刷新失败" };
     a = mmcodeAuth();
     refreshed = true;
     if (!a) return { ok: false, error: "刷新后读不到 MiniMax 登录态" };
   }
-  const doFetch = async (token: string) => {
-    const res = await fetch(MMCODE_API + path, {
-      ...opts,
-      headers: {
-        Accept: "application/json",
-        Authorization: "Bearer " + token,
-        ...(opts.method === "POST" ? { "Content-Type": "application/json" } : {}),
-        ...(opts.headers || {})
-      },
-      signal: AbortSignal.timeout(15000)
-    });
-    const text = await res.text();
-    let body: any = null;
-    try { body = text ? JSON.parse(text) : null; } catch { body = null; }
-    return { res, body };
-  };
-  try {
-    let { res, body } = await doFetch(a.accessToken);
-    if ((res.status === 401 || res.status === 403) && !refreshed) {
-      const rr = await mmcodeRefreshToken();
-      if (!rr.ok) return rr;
-      a = mmcodeAuth();
-      if (!a) return { ok: false, error: "刷新后读不到 MiniMax 登录态" };
-      ({ res, body } = await doFetch(a.accessToken));
-    }
-    if (res.status === 401 || res.status === 403) return { ok: false, error: "MiniMax 登录态过期，重新跑一次 mmcode login" };
-    if (!res.ok) return { ok: false, error: "MiniMax 接口 HTTP " + res.status };
+  const use = (r: any) => {
+    if (r.status === 401 || r.status === 403) return null;
+    if (r.ok === false && r.status === 0) return { ok: false, error: r.error };
+    if (!r.ok) return { ok: false, error: "MiniMax 接口 HTTP " + r.status };
+    const body = r.body;
     const code = body?.base_resp?.status_code;
     if (typeof code === "number" && code !== 0) return { ok: false, error: "MiniMax：" + (body?.base_resp?.status_msg || ("错误码 " + code)) };
     return { ok: true, body };
-  } catch (e: any) {
-    return { ok: false, error: "MiniMax 接口连不上：" + String(e?.message || e) };
+  };
+  let r = await mmcodeUpstream(path, opts, a.accessToken);
+  let done = use(r);
+  if (!done && !refreshed) {
+    const rr = await mmcodeCoordinatedRefresh();
+    if (!rr.ok) return { ok: false, error: rr.error || "MiniMax 令牌刷新失败" };
+    const a2 = mmcodeAuth();
+    if (!a2) return { ok: false, error: "刷新后读不到 MiniMax 登录态" };
+    r = await mmcodeUpstream(path, opts, a2.accessToken);
+    done = use(r);
   }
+  if (!done) return { ok: false, error: "MiniMax 登录态过期，重新跑一次 mmcode login" };
+  return done;
 }
 async function fetchMinimaxCredits() {
   if (!mmcodeAuth()) return { ok: false, error: "没找到 MiniMax Code 登录态（~/.waygate/mmcode）", at: Date.now() };
@@ -1482,11 +1515,16 @@ async function stopRelay(account: any, index: number) {
 // ── MiniMax 反代（waygate-mmcode，默认 8788）────────────────
 /** 探 MiniMax 反代状态：端口在不在听、入口找没找到、有没有登录态。只读，不动进程。 */
 async function minimaxRelayInfo() {
+  const a = mmcodeAuth();
+  const expiresAt = Number(a?.expiresAt) || 0;
   return {
     port: MMCODE_PORT,
     online: await probePort(MMCODE_PORT),
     entry: !!mmcodeEntry(),
-    hasCred: existsSync(MMCODE_AUTH_FILE)
+    hasCred: existsSync(MMCODE_AUTH_FILE),
+    // access token 还剩多久（分钟）；<=0 表示已过期，等下一次请求会走「协调刷新」
+    tokenLeftMinutes: expiresAt ? Math.round((expiresAt - Date.now()) / 60000) : null,
+    refreshMode: "waygate-mmcode 独占（插件只做协调刷新，不写 credential.json）"
   };
 }
 /** 启动 MiniMax 反代：端口被别的程序占着就报错不动它。用 process.execPath 跑入口 js（插件进程 PATH 里没有 npm 全局 bin） */
@@ -1755,6 +1793,15 @@ async function startPlatformLogin(id: string) {
     let fresh = false;
     try { fresh = existsSync(spec.cred) && statSync(spec.cred).mtimeMs >= startedAt - 2000; } catch {}
     writeLogin(id, { running: false, code, doneAt: Date.now(), ok: fresh, error: fresh ? "" : (code === 0 ? "登录进程结束了，但没写新凭证（多半是授权超时）" : "登录进程退出码 " + code) });
+    // MiniMax 重新登录写了新凭证：8788 里的 TokenManager 还攥着旧的 cached，重启它才会重读文件
+    if (fresh && id === "minimax") {
+      void (async () => {
+        try {
+          if (await probePort(MMCODE_PORT)) await stopMinimaxRelay();
+          if (readRelayIntent()["minimax"] !== false) await startMinimaxRelay();
+        } catch { /* 起停失败不影响登录结果 */ }
+      })();
+    }
   });
   for (let i = 0; i < 60; i++) {
     await sleep(250);
