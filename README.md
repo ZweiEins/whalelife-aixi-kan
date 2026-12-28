@@ -145,6 +145,12 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.22
+
+- **子代理页两个 UI 修复**（`buddy-credits/subagent`）：
+  - 运行页「模型」下拉旁边加了「**确认**」按钮：点它把当前选的模型存成默认模型（只改 `defaultModel`）。原来下拉**选了会被 1.8 秒轮询拨回默认值**（`load()` 里无条件覆盖 select 的 bug），所以看着像选不住、也没有确认。现在用户手动改了就不再被覆盖，旁边还有一行「本次用：xxx」的说明。
+  - 「**打开模型服务 →**」不再是 `a href="#models" target="_top"`：iframe 里相对 hash 会按 iframe 自己的 URL 解析（变成 `/plugins/buddy-credits/subagent/#models`），把插件页单独铺满整屏（看着像页面放大）。改成按钮 + JS：把**顶层**控制台的 hash 设成 `models`，控制台自己切到「模型服务」页（三处入口都改了：运行页、设置页、接入说明）。
+
 ### 0.1.21
 
 - **修 MiniMax 反复要重新登录（invalid_grant）**：根因是 refresh token 一次性轮换却在两处各刷各的（插件自己 POST oauth2/token 写 credential.json；waygate-mmcode 的 TokenManager 把凭证缓存在内存里 `this.cached ?? readSavedCredential()`，从不再读盘）。谁先用旧 refresh 刷，另一边就作废 → 8788 502 invalid_grant，手动 stop→start 才好。

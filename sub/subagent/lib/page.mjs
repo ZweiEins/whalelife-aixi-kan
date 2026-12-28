@@ -64,6 +64,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
 .chip{border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12px;display:inline-flex;align-items:center;gap:4px}
 .chips input{margin:0}
+.linkbtn{border:0;background:none;padding:0;margin:0;color:var(--accent);cursor:pointer;font:inherit;text-decoration:underline}
+.linkbtn:hover{text-decoration:underline}
 details summary{cursor:pointer;font-size:12.5px;color:var(--muted)}
 pre.doc{white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.7;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:480px;overflow:auto}
 mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
@@ -82,12 +84,14 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
 
   <fieldset><legend>试一句</legend>
     <div class="row">
-      <div><label class="f" for="q-model">模型</label><select id="q-model"></select></div>
-      <div><label class="f" for="q-mode">模式</label><select id="q-mode"><option value="read-only">只读</option><option value="workspace-write">可写（workspace-write）</option></select></div>
-      <div><label class="f" for="q-steps">步数</label><input id="q-steps" type="number" min="1" max="50" value="12"></div>
-      <div style="flex:0 0 auto"><button id="q-go" class="primary">运行</button></div>
+      <div style="flex:2 1 260px"><label class="f" for="q-model">模型</label><select id="q-model"></select></div>
+      <div style="flex:0 0 auto;align-self:flex-end"><button id="q-model-ok" type="button" title="确认当前选的模型，并把它存成默认模型（以后新开的运行就用它）">确认</button></div>
+      <div style="flex:1 1 130px"><label class="f" for="q-mode">模式</label><select id="q-mode"><option value="read-only">只读</option><option value="workspace-write">可写（workspace-write）</option></select></div>
+      <div style="flex:0 1 110px"><label class="f" for="q-steps">步数</label><input id="q-steps" type="number" min="1" max="50" value="12"></div>
+      <div style="flex:0 0 auto;align-self:flex-end"><button id="q-go" class="primary">运行</button></div>
     </div>
-    <p class="tip" style="margin:4px 0 0">这里的模型来自 WhaleLife 的「模型服务」配置；没有想要的模型，去 WL 的模型服务里添加 provider 和对话模型（或让你的 AI 帮你调 <code>/api/model-config</code> 加），加好后再回这里选。<a href="#models" target="_top"><b>打开模型服务 →</b></a></p>
+    <div id="q-model-note" class="tip" style="margin:2px 0 0"></div>
+    <p class="tip" style="margin:4px 0 0">这里的模型来自 WhaleLife 的「模型服务」配置；没有想要的模型，去 WL 的模型服务里添加 provider 和对话模型（或让你的 AI 帮你调 <code>/api/model-config</code> 加），加好后再回这里选。<button type="button" class="linkbtn" data-goto-models="1"><b>打开模型服务 →</b></button></p>
     <label class="f" for="q-task">任务说明</label>
     <textarea id="q-task" placeholder="例如：读 E:\\whalelife-main\\README.md，用三句话总结"></textarea>
     <div id="q-msg" class="tip" style="margin-top:6px"></div>
@@ -124,7 +128,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <div><label class="f" for="s-fallback">备用模型（一行一个，默认失败时按序换）</label><textarea id="s-fallback" style="min-height:52px"></textarea></div>
     </div>
     <p class="tip">模型本身归 WhaleLife 管：这里只列 WL 模型服务里<b>已启用、类型 chat、可调用</b>的对话模型，插件不自己配模型、也不内嵌增删。要新增/移除模型（反代或外部 API 都行），去 WL 的「模型服务」页做，或调 <code>/api/model-config</code>；加好回来刷新这个页面就能选。选 <code>doubao</code> 走豆包桌面端（不需要 WL 模型，一问一答、不带工具）。</p>
-    <div class="row"><div style="flex:0 0 auto"><a href="#models" target="_top"><button type="button">打开模型服务 →</button></a></div><div id="s-models-count" class="tip"></div></div>
+    <div class="row"><div style="flex:0 0 auto"><button type="button" class="linkbtn" data-goto-models="1">打开模型服务 →</button></div><div id="s-models-count" class="tip"></div></div>
   </fieldset>
   <fieldset><legend>运行参数</legend>
     <div class="row">
@@ -187,7 +191,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
   </fieldset>
   <fieldset><legend>模型与花费</legend>
     <ul>
-      <li><b>模型从哪来</b>：子代理不自己配模型，用的是 WL「模型服务」里已启用的可调用对话模型（反代或外部 API 都行）。要加/删模型，去 WL 的「模型服务」页（<a href="#models" target="_top">打开模型服务 →</a>）加 provider + 对话模型，或调 <code>/api/model-config</code>。</li>
+      <li><b>模型从哪来</b>：子代理不自己配模型，用的是 WL「模型服务」里已启用的可调用对话模型（反代或外部 API 都行）。要加/删模型，去 WL 的「模型服务」页（<button type="button" class="linkbtn" data-goto-models="1">打开模型服务 →</button>）加 provider + 对话模型，或调 <code>/api/model-config</code>。</li>
       <li>WL 里一个可调用模型都没有时，<code>subagent_run</code> 会报「没有可用的模型：……请先去模型服务加一个」。</li>
       <li>默认用设置里的默认模型（留空自动挑一个可用的）；<code>model</code> 参数可临时换；<b>调用失败时按 <code>fallbackModels</code> 实时换下一个模型</b>（比如某个反代挂了）。</li>
       <li>每次运行记录模型、步数、token（prompt / completion / cached），运行页与 <code>subagent_status</code> 里都能看。</li>
@@ -290,12 +294,49 @@ function renderCards() {
 }
 function paint(j) { STATE = j; renderStats(); renderCards(); }
 
+// 用户有没有手动改过「试一句」的模型/模式/步数；改过就不再被 1.8 秒轮询拨回默认
+let RUN_FORM_TOUCHED = false;
+let MODEL_LIST_SIG = "";
+function fillRunModels(force) {
+  if (!STATE) return;
+  const sig = (STATE.models || []).map((m) => m.id).join("|") + "#" + (STATE.config.defaultModel || "");
+  if (!force && sig === MODEL_LIST_SIG) return;   // 列表没变就不重建（重建会把用户选的值冲掉）
+  MODEL_LIST_SIG = sig;
+  const sel = $("q-model");
+  const keep = sel.value;
+  fillModels(sel, STATE.config);
+  if (RUN_FORM_TOUCHED && keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
+}
 async function load() {
   try { paint(await post("/state", {})); } catch (e) { /* 下次再试 */ }
-  if (STATE && STATE.config) {
+  if (!STATE || !STATE.config) return;
+  fillRunModels(false);
+  if (!RUN_FORM_TOUCHED) {
     if (!$("q-steps").value) $("q-steps").value = STATE.config.maxSteps;
-    if (!$("q-task").dataset.touched) { $("q-model").value = STATE.config.defaultModel || $("q-model").value; }
   }
+  showModelNote();
+}
+function showModelNote() {
+  const el = $("q-model-note");
+  if (!el || !STATE) return;
+  const sel = $("q-model").value;
+  const def = STATE.config.defaultModel || "";
+  const meta = (STATE.models || []).find((m) => m.id === sel);
+  const label = sel === "doubao" ? "豆包（桌面端 CDP）" : (meta ? (meta.name + "（" + sel + "）") : sel);
+  const isDef = def ? sel === def : false;
+  el.innerHTML = "本次用：<b>" + esc(label) + "</b>" + (isDef ? "（= 设置里的默认模型）" : (def ? "（临时选的；点「确认」可存成默认模型）" : "（还没设默认模型，这是自动挑的）"));
+}
+/** 把当前选的模型存成默认模型（走设置接口，只改 defaultModel，不动其它字段） */
+async function confirmRunModel() {
+  const sel = $("q-model").value;
+  if (!sel) return;
+  $("q-model-ok").disabled = true;
+  try {
+    const j = await post("/settings", { defaultModel: sel });
+    if (j.ok) { RUN_FORM_TOUCHED = false; await load(); $("q-model-note").innerHTML = "已把 <b>" + esc(sel) + "</b> 存成默认模型。"; }
+    else $("q-model-note").textContent = "保存失败：" + ((j.errors || []).join("；") || j.error || "未知");
+  } catch (e) { $("q-model-note").textContent = "保存失败：" + e.message; }
+  finally { $("q-model-ok").disabled = false; }
 }
 function fillModels(select, cfg) {
   if (!STATE) return;
@@ -303,9 +344,28 @@ function fillModels(select, cfg) {
   opts.push('<option value="doubao">豆包（桌面端 CDP）</option>');
   select.innerHTML = opts.join("");
   if (cfg && cfg.defaultModel) select.value = cfg.defaultModel;
+  else if (select.options.length) select.selectedIndex = 0;
 }
 
 // 运行页控件
+$("q-model").addEventListener("change", () => { RUN_FORM_TOUCHED = true; showModelNote(); });
+$("q-mode").addEventListener("change", () => { RUN_FORM_TOUCHED = true; });
+$("q-steps").addEventListener("input", () => { RUN_FORM_TOUCHED = true; });
+$("q-model-ok").onclick = () => { void confirmRunModel(); };
+// 「打开模型服务 →」：iframe 里 a[href="#models"] 会按 iframe 自己的 URL 解析（变成 /plugins/.../#models，把插件页单开铺满屏）。
+// 改成 JS：把顶层控制台的 hash 设成 models（控制台自己会切到「模型服务」页）。
+document.addEventListener("click", (ev) => {
+  const b = ev.target && ev.target.closest ? ev.target.closest("[data-goto-models]") : null;
+  if (!b) return;
+  ev.preventDefault();
+  try {
+    if (window.top && window.top !== window && window.top.location && window.top.location.origin === location.origin) {
+      window.top.location.hash = "models";
+      return;
+    }
+  } catch { /* 跨域拿不到 top 就退回本页跳 */ }
+  location.href = "/#models";
+});
 $("q-go").onclick = async () => {
   const task = $("q-task").value.trim();
   if (!task) { $("q-msg").textContent = "先写任务说明"; return; }
@@ -433,9 +493,9 @@ function fillSettings() {
   $("s-db-exe").value = d.exePath || ""; $("s-db-port").value = d.port || 9223;
   $("s-db-auto").checked = d.autoStart !== false; $("s-db-checkin").checked = d.autoCheckin === true;
   $("s-db-time").value = d.checkinTime || "08:00";
-  fillModels($("q-model"), c);
-  $("q-mode").value = c.defaultMode;
-  $("q-steps").value = c.maxSteps;
+  MODEL_LIST_SIG = "";
+  fillRunModels(true);
+  if (!RUN_FORM_TOUCHED) { $("q-mode").value = c.defaultMode; $("q-steps").value = c.maxSteps; }
 }
 $("s-save").onclick = async () => {
   const tools = [...document.querySelectorAll("[data-tool]")].filter((el) => el.checked).map((el) => el.value);
