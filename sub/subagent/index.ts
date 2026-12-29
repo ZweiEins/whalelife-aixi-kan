@@ -500,13 +500,13 @@ export async function apply(ctx: Context) {
   // ── 注册工具 ────────────────────────────────────────
   ctx.tools.register({
     name: "subagent_run",
-    description: "派一个子代理：在独立上下文里用指定模型跑一件事，把最终结果交回来。适合机械活（大范围搜索、读一堆文件、整理归类、代码审查）、需要干净上下文的长调查；简单问答、要你亲自和用户来回确认的事别派。可以一次同时开多个（每个都会返回独立 id），也可以用 wait:false 异步开来后各干各的。默认只读；改文件要显式 mode=\"workspace-write\"。工具（读/写/命令）经「手」插件执行，不传则用设置里的工具清单/tools 参数覆盖。模型来自 WL「模型服务」里已启用的可调用对话模型（没有就去模型服务加一个，或 model=\"doubao\" 走豆包桌面端）。可选联动（默认都不开）：传 loop=<loopId> 会在这次运行结束后自动调 loop_round 记一轮（记不上不影响运行，结果里会写「未能记到自我迭代：…」；用了它就**别**在主会话里再自己调 loop_round，免得记两轮）；传 wake:true 会在跑完后调自我唤醒（selfcare/wake）的 fire 叫醒 WL（异步运行默认就会叫醒，见设置 wakeOnDone）。",
+    description: "派一个子代理：在独立上下文里用指定模型跑一件事，把最终结果交回来。适合机械活（大范围搜索、读一堆文件、整理归类、代码审查）、需要干净上下文的长调查；简单问答、要你亲自和用户来回确认的事别派。可以一次同时开多个（每个都会返回独立 id），也可以用 wait:false 异步开来后各干各的。默认只读；改文件要显式 mode=\"workspace-write\"。工具（读/写/命令）经「手」插件执行，不传则用设置里的工具清单/tools 参数覆盖。模型来自 WL「模型服务」里已启用的可调用对话模型（没有就去模型服务加一个，或 model=\"doubao\" 走豆包桌面端；**用户说让豆包画图/生图时，用本工具并传 model=\"doubao\"，不要调 draw(backend=\"doubao\")——draw 没有豆包后端**）。可选联动（默认都不开）：传 loop=<loopId> 会在这次运行结束后自动调 loop_round 记一轮（记不上不影响运行，结果里会写「未能记到自我迭代：…」；用了它就**别**在主会话里再自己调 loop_round，免得记两轮）；传 wake:true 会在跑完后调自我唤醒（selfcare/wake）的 fire 叫醒 WL（异步运行默认就会叫醒，见设置 wakeOnDone）。",
     schema: {
       type: "object",
       properties: {
         task: { type: "string", description: "要子代理做的具体任务，越清楚越好" },
         label: { type: "string", description: "短标题（可选，页面显示用）" },
-        model: { type: "string", description: "模型配置 ID（可选，省略用设置里的默认模型；可用 doubao 走豆包桌面端）" },
+        model: { type: "string", description: "模型配置 ID（可选，省略用设置里的默认模型；可用 doubao 走豆包桌面端；让豆包画图/生图就用它这个 model，不用 draw）" },
         max_steps: { type: "integer", description: "最多几步（默认用设置）" },
         mode: { type: "string", description: "read-only（默认，只读）或 workspace-write（可写）" },
         tools: { type: "array", items: { type: "string" }, description: "本次允许的工具名（可选，省略用设置里的）" },

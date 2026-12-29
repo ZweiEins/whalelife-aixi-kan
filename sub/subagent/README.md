@@ -139,6 +139,7 @@ hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组�
 
 ## 豆包桌面端后端（CDP）
 
+- **让豆包画图/生图**：调 `subagent_run`，传 `model="doubao"` 和画图任务；**不要调 `draw(backend="doubao")`**——studio 的 draw 没有豆包后端（会报「没有这个后端：doubao」），豆包是走子代理这里的。
 - 设置里把默认模型或 `model` 参数设成 `doubao`，子代理就不走 `ctx.llm.chat`，而是把任务通过 CDP 丢给豆包桌面端，等回复当最终文本（**一问一答，不带工具**；不花反代积分，不需要 WL 模型）。
 - 豆包必须带 `--remote-debugging-port=9223` 启动；插件能检测 9223 通不通、有没有对话页，也能点「启动豆包（后台）」用 `Start-Process -WindowStyle Minimized` 带端口拉起（**后台/最小化能跑，不抢焦点**）。
 - 插件里的桥优化了等待：轮询 100ms + 文本稳定 500ms 就返回（原版 1500ms 轮询 + 连续两轮稳定 ≈ 4.5 秒）；实测 2.2 秒 vs 原版 5.3 秒（本机）。
@@ -149,6 +150,7 @@ hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组�
 - **0.1.29**：修页面抖动 —— 1.8 秒轮询的 `paint()` 原来无条件重写 `#stats` / `#cards` / `#db-stats` 的 `innerHTML`，数据没变也重建全部节点。现在三处都先比渲染签名，没变就一个 DOM 都不碰；卡片区真变了才更新，并复用没变的卡片节点。`selftest.mjs` 加了 2 条回归（内联脚本语法 + 无变化不重写 DOM），共 23 项。
 - **0.1.28**：撤回 0.1.26 那种「往 WL 宿主 `core/ui/` 注入面板脚本」的做法（改宿主 = 审核不过，也不该依赖控制台内部 DOM）。现在只用插件 API 允许的入口：侧栏「子代理」（`navigation: true`）、本页深链 `?run=<id>`、以及主对话气泡里的 Markdown 链接。
 - **0.1.27**：豆包生图后，子代理会把图床图片下载到 `data/images/` 并在结果末尾附 `[[img:<本地路径>]]`，这样 WL 聊天里能直接显示这张图（豆包本身只给资源 ID / 图床 URL，不给本地文件）。实现要点：发之前先记下页面上已有的 https 图 URL 集合，回复结束后再等新图挂上（豆包「文字先出、图后到」，实测差约 1 秒，最多等 6 秒）。
+- **0.1.34**：把豆包画图怎么调写进 `subagent_run` 的工具说明和 README——让豆包画图用 `subagent_run(model="doubao")`，不是 `draw(backend="doubao")`（draw 没有豆包后端）。
 - **0.1.33**：豆包出的图 **自动进 WL 图库**，QQ（私聊/群聊）就能发了。走的是对方插件**公开**的服务，不改宿主、不改 qq/gallery 源码：
   - 子插件 manifest 加 `optionalDepends: [gallery, qq]`，用 `ctx.optional('gallery')` / `ctx.optional('qq')` 接。**没装图库或 QQ 时照常跑**，只是没有这个能力；`/state` 的 `imageOut.gallery` / `imageOut.qq` / `imageOut.groupTool` 能看到当前有没有接上。
   - **入库对谁都做**（网页 / QQ 私聊 / QQ 群聊）：图下载到 `data/images/` 后调 `gallery.ingest({base64,name,description,tags:['子代理','豆包'],purposes:['image'],source:'subagent'})` 拿图库 id（= 图片字节 sha256）。`subagent_run` / `subagent_status` 的结果多了 `galleryIds`。**网页端照旧显示图**（`[[img:本地路径]]` 没动）。
