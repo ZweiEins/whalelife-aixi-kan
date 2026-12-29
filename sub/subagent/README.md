@@ -117,6 +117,7 @@ hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组�
 - 豆包必须带 `--remote-debugging-port=9223` 启动；插件能检测 9223 通不通、有没有对话页，也能点「启动豆包（后台）」用 `Start-Process -WindowStyle Minimized` 带端口拉起（**后台/最小化能跑，不抢焦点**）。
 - 插件里的桥优化了等待：轮询 100ms + 文本稳定 500ms 就返回（原版 1500ms 轮询 + 连续两轮稳定 ≈ 4.5 秒）；实测 2.2 秒 vs 原版 5.3 秒（本机）。
 - **0.1.25 修**：`Cdp.send` 之前一直用连接的 8 秒超时，`eval(expr, timeoutMs)` 的 `timeoutMs` 没生效 → 生图/长回答 8 秒就被判「CDP 调用超时」。现在按传入超时等；且「结束」要同时满足「文本稳定 500ms」**和**「豆包不在生成」（`chat_input_send_button` 的 `aria-disabled` 不再是 `true`）——豆包出图会先吐一句停几秒再续，只看文本稳定会早退。实测出图 10.9–13.4 秒 `completed`。
+- **0.1.28**：撤回 0.1.26 那种「往 WL 宿主 `core/ui/` 注入面板脚本」的做法（改宿主 = 审核不过，也不该依赖控制台内部 DOM）。现在只用插件 API 允许的入口：侧栏「子代理」（`navigation: true`）、本页深链 `?run=<id>`、以及主对话气泡里的 Markdown 链接。
 - **0.1.27**：豆包生图后，子代理会把图床图片下载到 `data/images/` 并在结果末尾附 `[[img:<本地路径>]]`，这样 WL 聊天里能直接显示这张图（豆包本身只给资源 ID / 图床 URL，不给本地文件）。实现要点：发之前先记下页面上已有的 https 图 URL 集合，回复结束后再等新图挂上（豆包「文字先出、图后到」，实测差约 1 秒，最多等 6 秒）。
 - 豆包签到走页面同源接口：`POST /alice/ug/campaign/landing/checkin`（scene=default），返回 `checked_in / continuous_days / reward_amount`；额度记录读 `/alice/ug/campaign/quotas/records/`。都在页面里 fetch（cookie 由豆包自己带，不外传）。面板有豆包卡片：状态、启动、一键签到、自动签到（可选）。
 

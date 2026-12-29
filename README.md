@@ -145,17 +145,11 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
-### 0.1.27
+### 0.1.28
 
-- **豆包生图后图片能显示在对话里了**：豆包只给图床 URL（不给本地文件），所以主对话/子代理发不出图。现在 `doubaoAsk` 会记录发之前已有的图、回复结束后再等新图出现（实测豆包是「文字先出、图后到」，差约 1 秒），拿到 https URL 后由子代理下载到 `sub/subagent/data/images/`（在 `/api/media` 允许的 `plugins/` 根下），并在结果文本末尾附 `[[img:<本地路径>]]` → WL 聊天里能直接显示。
-- `[[img:…]]` 走 WL 原生渲染（`rich.js` → `<img src="/api/media?path=…">`），已验证 `/api/media` 200 且字节是 PNG。
-- **修「对话页子代理面板滚轮被拉回原位/自己收回去」**：宿主动话进行中收到 `context` 事件会 `this.content.innerHTML = markup` 整块重绘，我们注入的入口和面板被销毁重建 → 滚动位置归零、展开状态丢失。现在面板记住现场（开着没、看哪条、筛选、滚动位置），用 `MutationObserver` 盯住重绘并立刻照原样恢复。
-
-### 0.1.26
-
-- **对话页直接看子代理（页内面板，不跳走）**：宿主控制台的「对话」页头部加了「子代理 N」入口，点开就在当前页展开面板：全部/运行中/已完成/失败筛选 → 点一条看过程 → 返回列表 → 返回对话，全程不离开 `#chat`、不开新标签。数据走插件自己的 `/plugins/buddy-credits/subagent/state|events`。
-- 面板前端源码放在 `webui/subagent-panel.js`（随包），由宿主 `core/ui/` 加载；宿主要动两处（index.html 引脚本 + `core/web.ts` 的 assets 白名单）。这两处已写进 `tools/wl-upgrade-patch.mjs` 的 6.6 段，**WL 升级后跑一次 `node tools/wl-upgrade-patch.mjs` 会自动补回**。
-- 修「看过程」滚轮滑到底后又跳回最顶：`renderCards()` 每 1.8 秒 `cards.innerHTML = ...` 重建卡片，过程框跟着旧卡片被销毁、`scrollTop` 被浏览器清零。现在重绘前先把过程框摘下并记下 `scrollTop`/是否贴底，重建后按原样复位。
+- **回滚对 WL 宿主的改动**：0.1.26/0.1.27 曾往宿主 `core/ui/` 塞过一份面板脚本、改过 `index.html` 和 `core/web.ts`——那是改 WL 本体，插件审核过不了（`architecture/PLUGINS.md` 也写明插件不得依赖控制台内部 DOM/API）。现已**全部还原**（`index.html`、`web.ts`、`tools/wl-upgrade-patch.mjs` 都回到改动前，`core/ui/subagent-panel.js` 删除），插件不再碰宿主任何文件。
+- 保留的合规入口：① 侧栏「子代理」固定入口（`navigation: true`，插件 API 原生支持）；② 插件自己的页面 `/plugins/buddy-credits/subagent/`（含 `?run=<id>` 深链、看过程、返回对话）；③ 对话气泡里的 Markdown 深链（`subagent_run` 返回的 `hint`，点开即看那次过程）；④ 父插件 WorkBuddy 页面右上角「子代理 →」。
+- **保留的修复**：豆包生图存本地 + `[[img:本地路径]]`（0.1.27 那部分，不碰宿主）；子插件页面「看过程」滚轮不回到顶部（0.1.23 起的 `scrollTop` 保留逻辑）。
 
 ### 0.1.25
 
