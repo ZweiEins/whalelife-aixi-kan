@@ -52,7 +52,10 @@
       '.sa-entry .sa-dot{width:7px;height:7px;border-radius:50%;background:#35c07a;display:inline-block}',
       '.sa-entry .sa-dot.busy{background:#e0a030;animation:sa-pulse 1.1s infinite}',
       '@keyframes sa-pulse{0%,100%{opacity:1}50%{opacity:.35}}',
-      '.sa-panel{position:absolute;z-index:40;left:0;right:0;top:100%;margin-top:8px;background:var(--panel,#fff);border:1px solid var(--line,#e4e4ee);border-radius:14px;box-shadow:0 18px 44px rgba(20,18,45,.18);padding:12px 14px;max-height:min(62vh,560px);overflow:hidden;display:flex;flex-direction:column}',
+      '.sa-panel{margin:6px 0 10px;background:var(--panel,#fff);border:1px solid var(--line,#e4e4ee);border-radius:12px;box-shadow:inset 0 0 0 1px rgba(97,88,217,.06);padding:10px 14px;max-height:min(32vh,320px);overflow:hidden;display:flex;flex-direction:column;flex:0 0 auto}',
+      // 面板展开时把整个对话面板拉高，别让消息区被压没
+      '.chat-panel.sa-open{height:calc(100vh - 130px)}',
+      '@media (max-width:900px){.chat-panel.sa-open{height:calc(100dvh - 120px)}}',
       '.sa-panel[hidden]{display:none}',
       '.sa-panel-head{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}',
       '.sa-panel-head strong{font-size:13px}',
@@ -106,11 +109,9 @@
   /* ── 面板 ── */
   function ensurePanel() {
     var header = document.querySelector('.chat-header');
-    if (!header) return null;
+    if (!header || !header.parentNode) return null;
     var panel = document.getElementById('sa-panel');
     if (!panel) {
-      // chat-header 需要 relative 定位，面板才能贴在它下面
-      if (getComputedStyle(header).position === 'static') header.style.position = 'relative';
       panel = document.createElement('div');
       panel.id = 'sa-panel';
       panel.className = 'sa-panel';
@@ -118,7 +119,7 @@
       panel.innerHTML = [
         '<div class="sa-panel-head">',
         '  <strong>子代理</strong>',
-        '  <button type="button" class="sa-tab on" data-sa-f="all">全部</button>',
+        '  <button type="button" class="sa-tab" data-sa-f="all">全部</button>',
         '  <button type="button" class="sa-tab" data-sa-f="running">运行中</button>',
         '  <button type="button" class="sa-tab" data-sa-f="done">已完成</button>',
         '  <button type="button" class="sa-tab" data-sa-f="failed">失败</button>',
@@ -128,24 +129,58 @@
         '<div class="sa-body" id="sa-body"></div>',
         '<div class="sa-panel-foot"><span id="sa-foot-tip"></span><span class="sp" style="flex:1 1 auto"></span><a href="/plugins/buddy-credits/subagent/" target="_blank" rel="noopener">在完整页面打开 ↗</a></div>'
       ].join('');
-      header.appendChild(panel);
+      // 插到 chat-header 后面：.chat-panel 是 flex column，面板展开时消息区自动被挤下去，不遮挡对话
+      header.parentNode.insertBefore(panel, header.nextSibling);
+      syncTabUI(panel);
+      // 记录用户是否停在底部（只有停在底部，新事件来了才自动跟随；否则保持用户的位置）
+      panel.addEventListener('scroll', function (ev) {
+        var t = ev.target;
+        if (!t || t.id !== 'sa-body') return;
+        state.autoStick = t.scrollHeight - t.scrollTop - t.clientHeight < 24;
+        if (!state.autoStick) UI.scrollTop = t.scrollTop;   // 记住用户看到哪了（贴底时不记，交给自动跟随）
+      }, true);
       panel.addEventListener('click', function (ev) {
         var f = ev.target.closest ? ev.target.closest('[data-sa-f]') : null;
         if (f) {
-          panel.querySelectorAll('[data-sa-f]').forEach(function (x) { x.classList.toggle('on', x === f); });
           state.filter = f.getAttribute('data-sa-f');
+          UI.filter = state.filter;
+          syncTabUI(panel);
           renderBody();
           return;
         }
         if (ev.target.id === 'sa-back' || (ev.target.closest && ev.target.closest('#sa-back'))) { close(); return; }
         var row = ev.target.closest ? ev.target.closest('[data-sa-run]') : null;
         if (row) { openRun(row.getAttribute('data-sa-run')); return; }
-        if (ev.target.id === 'sa-back-to-list') { state.runId = null; state.events = []; state.eventsKey = ''; stopEvPoll(); renderBody(); return; }
+        if (ev.target.id === 'sa-back-to-list') { state.runId = null; UI.runId = null; UI.scrollTop = 0; state.events = []; state.eventsKey = ''; stopEvPoll(); lastRunId = ''; renderBody(); return; }
       });
     }
     return panel;
   }
 
+  // 每 1.8s 刷新会重绘 #sa-body（它自己就是滚动容器），直接 innerHTML 会把 scrollTop 清零
+  // = 用户滑下去看过程会被弹回最顶。这里统一走 paintHtml：html 没变不重写，变了先记住
+  // 原来的 scrollTop 和「是否贴底」，重写完再还原（贴底就继续跟随新事件）。
+  var lastHtml = '';
+  var lastRunId = '';
+  // 宿主控制台在对话进行中会 this.content.innerHTML = markup 整块重绘对话页（收到 context 事件时），
+  // 我们注入的入口和面板会被一起销毁重建 —— 表现为「滚轮被拉回原位 / 面板自己收回去」。
+  // 这里记住现场（开着没、看着哪条、筛选、滚动位置），重绘后立刻照原样恢复。
+  var UI = { open: false, runId: null, filter: 'all', scrollTop: 0 };
+  function paintHtml(body, html, resetTop, restoreTop) {
+    if (html === lastHtml && !resetTop && restoreTop == null) return;
+    lastHtml = html;
+    var keep = restoreTop != null ? restoreTop : body.scrollTop;
+    body.innerHTML = html;
+    if (resetTop) { body.scrollTop = 0; state.autoStick = false; }
+    else if (state.autoStick) body.scrollTop = body.scrollHeight;   // 用户本来就在底部才跟随新事件
+    else body.scrollTop = keep;
+  }
+
+  function syncTabUI(panel) {
+    if (!panel) return;
+    var f = state.filter || 'all';
+    panel.querySelectorAll('[data-sa-f]').forEach(function (x) { x.classList.toggle('on', x.getAttribute('data-sa-f') === f); });
+  }
   function renderBody() {
     var body = document.getElementById('sa-body');
     if (!body) return;
@@ -156,11 +191,13 @@
     if (f === 'running') list = runs.filter(function (r) { return r.status === 'running' || r.status === 'queued'; });
     if (f === 'done') list = runs.filter(function (r) { return r.status === 'completed'; });
     if (f === 'failed') list = runs.filter(function (r) { return ['completed', 'running', 'queued'].indexOf(r.status) < 0; });
+    var listReset = lastRunId !== '';
+    lastRunId = '';
     if (!list.length) {
-      body.innerHTML = '<div class="sa-empty">' + (state.lastError ? ('读不到状态：' + esc(state.lastError)) : '还没有子代理运行记录。让艾汐派一个：说「派个子代理去…」就行。') + '</div>';
+      paintHtml(body, '<div class="sa-empty">' + (state.lastError ? ('读不到状态：' + esc(state.lastError)) : '还没有子代理运行记录。让艾汐派一个：说「派个子代理去…」就行。') + '</div>', listReset);
       return;
     }
-    body.innerHTML = list.slice(0, 30).map(function (r) {
+    var listHtml = list.slice(0, 30).map(function (r) {
       var t = r.label || String(r.task || '').slice(0, 40);
       var dur = r.durationMs != null ? fmtMs(r.durationMs) : (r.started ? fmtMs(Date.now() - r.started) : '—');
       var prog = r.status === 'running' ? ('第 ' + (r.steps || 0) + '/' + (r.maxSteps || 0) + ' 步') : ('步 ' + (r.steps || 0));
@@ -170,8 +207,10 @@
         + '<div class="m">' + esc(r.model || '') + ' · ' + esc(prog) + ' · ' + esc(dur) + (tok ? ' · ' + esc(tok) : '') + (r.mode === 'workspace-write' ? ' · 可写' : ' · 只读') + '</div>'
         + '</div>';
     }).join('');
+    paintHtml(body, listHtml, listReset);
   }
 
+  var restoring = false;
   function renderRun(body) {
     var r = (state.runs || []).filter(function (x) { return x.id === state.runId; })[0] || { id: state.runId };
     var t = r.label || String(r.task || '').slice(0, 60);
@@ -193,13 +232,16 @@
       if (ev.type === 'error') return '<div class="sa-ev err"><div class="hd">[' + time + '] 错误：' + esc(ev.note || ev.error || '') + '</div></div>';
       return '<div class="sa-ev"><div class="hd">[' + time + '] ' + esc(EV_LABEL[ev.type] || ev.type) + (ev.note ? '：' + esc(ev.note) : '') + (ev.task ? '：' + esc(ev.task) : '') + (ev.model ? ' · ' + esc(ev.model) : '') + '</div></div>';
     }).join('');
-    body.innerHTML = '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">'
+    var html = '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">'
       + '<button type="button" class="sa-back" id="sa-back-to-list">← 返回列表</button>'
       + '<span class="sa-badge ' + esc(r.status || '') + '">' + esc(ST[r.status] || r.status || '') + '</span>'
       + '<strong style="font-size:12.5px">' + esc(t) + '</strong></div>'
       + (evs || '<div class="sa-empty">还没有事件</div>');
-    var box = body;
-    box.scrollTop = 0;
+    // 只有「刚点进这一次运行」才回到顶部；之后每 1.8s 的刷新保留用户的滚动位置。
+    // restoring=true（宿主整块重绘后恢复现场）时连「切换」也不算，直接回原位置。
+    var switched = lastRunId !== state.runId && !restoring;
+    lastRunId = state.runId;
+    paintHtml(body, html, switched, restoring ? UI.scrollTop : null);
   }
 
   function updateEntryBadge() {
@@ -247,27 +289,67 @@
 
   function openRun(id) {
     state.runId = id;
+    UI.runId = id;
+    UI.scrollTop = 0;
     state.events = [];
     state.eventsKey = '';
+    state.autoStick = false;
     renderBody();
     startEvPoll();
   }
-  function open() {
+  function markChat(open) {
+    var cp = document.querySelector('.chat-panel');
+    if (cp) cp.classList.toggle('sa-open', !!open);
+  }
+  function open(restoring) {
     ensureStyle();
     var panel = ensurePanel();
     if (!panel) return;
     state.open = true;
+    UI.open = true;
     panel.hidden = false;
+    markChat(true);
+    if (restoring) { renderBody(); }
     refresh();
     if (state.runId) startEvPoll();
   }
   function close() {
     state.open = false;
+    UI.open = false;
     stopEvPoll();
     var panel = document.getElementById('sa-panel');
     if (panel) panel.hidden = true;
+    markChat(false);
   }
   function toggle() { if (state.open) close(); else open(); }
+
+  /** 宿主整块重绘后：把入口 + 面板按原样补回来（展开状态/选中的 run/筛选/滚动位置）。 */
+  function restoreUI() {
+    if (window.location.hash.replace(/^#/, '') !== 'chat') return;
+    if (!document.querySelector('.chat-header')) return;
+    ensureStyle();
+    if (!ensureEntry()) return;
+    var panel = ensurePanel();
+    if (!panel) return;
+    syncTabUI(panel);
+    if (UI.open) {
+      state.open = true;
+      state.runId = UI.runId;
+      state.filter = UI.filter || 'all';
+      restoring = true;
+      try {
+        panel.hidden = false;
+        markChat(true);
+        renderBody();
+        var b = document.getElementById('sa-body');
+        if (b) b.scrollTop = UI.scrollTop || 0;
+      } finally { restoring = false; }
+      if (state.runId) startEvPoll();
+    } else {
+      panel.hidden = true;
+      markChat(false);
+    }
+  }
 
   /* ── 路由变化：进/出对话页 ── */
   function onHashChange() {
@@ -278,10 +360,12 @@
       if (panel) panel.hidden = true;
       state.open = false;
       stopEvPoll();
+      markChat(false);
       var old = document.getElementById('sa-entry');
       if (old) old.remove();
       var p2 = document.getElementById('sa-panel');
       if (p2) p2.remove();
+      UI.open = false; UI.runId = null; UI.scrollTop = 0;
       return;
     }
     setTimeout(function () { ensureStyle(); if (ensureEntry()) { ensurePanel(); if (state.open) { var p = document.getElementById('sa-panel'); if (p) p.hidden = false; } } }, 60);
@@ -301,10 +385,36 @@
     ensureStyle();
     onHashChange();
     startPoll();
-    // 页面里偶尔会整块重绘对话（切会话/刷新状态），补挂入口
+    // 宿主在对话中收到 context 事件会 content.innerHTML = markup 整块重绘对话页，
+    // 我们注入的东西会被销毁 → 用 MutationObserver 立刻按现场恢复（不等轮询）。
+    var pending = 0;
+    try {
+      var mo = new MutationObserver(function () {
+        if (pending) return;
+        pending = setTimeout(function () {
+          pending = 0;
+          if (window.location.hash.replace(/^#/, '') !== 'chat') return;
+          if (!document.getElementById('sa-entry') || (UI.open && !document.getElementById('sa-panel'))) restoreUI();
+          else if (UI.open) {
+            var p = document.getElementById('sa-panel');
+            if (p && p.hidden) { p.hidden = false; markChat(true); }
+          }
+        }, 30);
+      });
+      var content = document.getElementById('content') || document.body;
+      mo.observe(content, { childList: true, subtree: true });
+    } catch (e) {
+      // 老浏览器没有 MutationObserver：退回定时检查
+      setInterval(function () {
+        if (window.location.hash.replace(/^#/, '') === 'chat' && !document.getElementById('sa-entry')) restoreUI();
+      }, 800);
+    }
+    // 兜底：万一 observer 没触发（例如 content 节点本身被换掉）
     setInterval(function () {
-      if (window.location.hash.replace(/^#/, '') === 'chat' && document.querySelector('.chat-header') && !document.getElementById('sa-entry')) { ensureEntry(); ensurePanel(); }
-    }, 1200);
+      if (window.location.hash.replace(/^#/, '') !== 'chat') return;
+      var e = document.getElementById('sa-entry'), p = document.getElementById('sa-panel');
+      if (!e || (UI.open && (!p || p.hidden))) restoreUI();
+    }, 1000);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();

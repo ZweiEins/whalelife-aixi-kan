@@ -5,7 +5,7 @@
 import type { Context } from "whalelife";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { renderRunnerPage } from "./lib/page.mjs";
 import { normalizeConfig, validateConfigInput } from "./lib/config.mjs";
 import { RunStore, newRunId, validRunId, summarize, truncateBytes } from "./lib/store.mjs";
@@ -20,6 +20,33 @@ const DOUBAO_MODEL_ID = "doubao";
 const CONFIG_FILE = "config.json";
 /** 子代理页深链：?run=<id> 打开时自动展开那次运行的过程。 */
 const RUN_PAGE = "/plugins/buddy-credits/subagent/";
+const IMAGES_DIR = join(DATA, "images");
+/** 豆包生图只给图床 URL（不是本地文件）；WL 的对话里要 [[img:本地路径]] 才能显示，
+ *  所以把它下载到插件 data/images/（在宿主的 /api/media 允许根 plugins/ 下）。 */
+async function saveDoubaoImages(urls: string[]): Promise<string[]> {
+  const saved: string[] = [];
+  if (!urls || !urls.length) return saved;
+  await mkdir(IMAGES_DIR, { recursive: true });
+  for (const url of urls.slice(0, 6)) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
+      if (!res.ok) continue;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 200) continue;
+      // 按字节头认格式（图床的 content-type 有时和实际不一致）
+      const isPng = buf[0] === 0x89 && buf[1] === 0x50;
+      const isJpg = buf[0] === 0xff && buf[1] === 0xd8;
+      const isWebp = buf.subarray(0, 4).toString("ascii") === "RIFF";
+      const ext = isPng ? "png" : isJpg ? "jpg" : isWebp ? "webp" : "";
+      if (!ext) continue;
+      const name = "doubao-" + Date.now().toString(36) + "-" + (saved.length + 1) + "." + ext;
+      const file = join(IMAGES_DIR, name);
+      await writeFile(file, buf);
+      saved.push(file);
+    } catch { /* 单张失败不影响整次运行 */ }
+  }
+  return saved;
+}
 const runLink = (id: string) => RUN_PAGE + "?run=" + encodeURIComponent(id);
 
 type Run = {
@@ -179,7 +206,18 @@ export async function apply(ctx: Context) {
         // 豆包后端：一问一答，不带工具
         const out = await doubaoAsk({ port: cfg.doubao.port, prompt: run.task, timeoutMs: cfg.timeoutSec * 1000 });
         run.steps = 1;
-        run.text = out.text;
+        let finalText = out.text;
+        // 豆包生图：图在它的图床 URL 上，不是本地文件 → 下载存到 data/images/，再把
+        // [[img:本地路径]] 附在结果后面，这样 WL 的对话里能直接显示这张图。
+        const imgUrls: string[] = Array.isArray((out as any).imgUrls) ? (out as any).imgUrls : [];
+        if (imgUrls.length) {
+          const files = await saveDoubaoImages(imgUrls);
+          if (files.length) {
+            finalText = (finalText ? finalText + "\n\n" : "") + files.map((p) => "[[img:" + p + "]]").join("\n");
+            await pushEvent(run.id, { at: Date.now(), type: "tool", name: "doubao_image_save", ok: true, ms: 0, args: imgUrls.length + " 张图", result: files.join(" , "), step: 1 });
+          }
+        }
+        run.text = finalText;
         run.status = "completed";
         await pushEvent(run.id, { at: Date.now(), type: "step", step: 1, ms: out.ms, text: summarize(out.text, 240), finish: "stop", calls: [], usage: { prompt: 0, completion: 0, total: 0 } });
       } else {

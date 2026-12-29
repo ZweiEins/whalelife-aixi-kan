@@ -130,6 +130,11 @@ export async function doubaoAsk({ port = 9223, prompt, timeoutMs = 120000, useNe
       const typed = (ce.innerText || '').trim();
       if (!typed) return JSON.stringify({ error: '没能往输入框写文字' });
       const before = getReply();
+      // 记下发之前已有哪些 https 图（豆包生图给的是图床 URL，不是本地文件；不存下来主对话就发不出图）。
+      // 注意不能只记「数量」：豆包发完消息会把列表重排/清空再重建，数量会变。
+      const httpsImgs = () => [...document.querySelectorAll('[data-testid="receive_message"] img')]
+        .map((i) => i.currentSrc || i.src || '').filter((u) => /^https?:/i.test(u));
+      const seenBefore = new Set(httpsImgs());
       let clicked = false;
       for (let i = 0; i < 40; i++) {
         const b = document.querySelector('[data-testid="chat_input_send_button"]');
@@ -162,13 +167,22 @@ export async function doubaoAsk({ port = 9223, prompt, timeoutMs = 120000, useNe
         }
         await new Promise((r) => setTimeout(r, 100));
       }
-      return JSON.stringify({ done, reply: lastText, firstAt, waited: Date.now() - start, sawGen });
+      // 这次新出现的图片：豆包是「先出文字、图后到」（实测文字完 t+14.4s，图 t+15.3s 才挂上），
+      // 所以结束后再多等一会儿，直到有新 https 图出现或等满 6 秒。
+      let imgUrls = [];
+      const collectNew = () => httpsImgs().filter((u) => !seenBefore.has(u));
+      for (let w = 0; w < 60; w++) {
+        imgUrls = collectNew();
+        if (imgUrls.length) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return JSON.stringify({ done, reply: lastText, firstAt, waited: Date.now() - start, sawGen, imgUrls });
     })()`, timeoutMs + 20000);
 
     const out = JSON.parse(reply);
     if (out.error) throw new Error(out.error);
     if (!out.done || !out.reply) throw new Error(`等了 ${Math.round((Date.now() - t0) / 1000)} 秒没等到回复`);
-    return { text: out.reply, ms: Date.now() - t0, firstTextMs: out.firstAt, waitedMs: out.waited };
+    return { text: out.reply, ms: Date.now() - t0, firstTextMs: out.firstAt, waitedMs: out.waited, imgUrls: Array.isArray(out.imgUrls) ? out.imgUrls : [] };
   } finally {
     c.close();
   }
