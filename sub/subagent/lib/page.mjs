@@ -294,17 +294,25 @@ function renderCards() {
   if (FILTER === "running") list = runs.filter((r) => r.status === "running" || r.status === "queued");
   if (FILTER === "done") list = done;
   if (FILTER === "failed") list = failed;
+  // 重绘前先把过程框摘下来（否则它会跟着旧卡片的 innerHTML 一起被销毁，scrollTop 被浏览器清零 = 滚轮回到最顶）
+  let keepTop = 0, keepStick = false;
+  if (procBox && procBox.parentNode) {
+    keepTop = procBox.scrollTop;
+    keepStick = procBox.scrollHeight - procBox.scrollTop - procBox.clientHeight < 40;
+    procBox.parentNode.removeChild(procBox);
+  }
   $("cards").innerHTML = list.map(cardHtml).join("");
   $("cards-empty").style.display = list.length ? "none" : "";
-  // 轮询 1.8 秒会重绘 cards；过程框是常驻节点，重绘后挂回选中的卡片，展开状态不丢。
+  // 轮询 1.8 秒会重绘 cards；过程框是常驻节点，重绘后挂回选中的卡片，展开状态和滚动位置都不丢。
   if (procBox) {
     const card = SELECTED ? $("cards").querySelector('[data-card="' + SELECTED + '"]') : null;
     if (card) {
-      if (procBox.parentNode !== card) card.appendChild(procBox);   // 已在卡里就别再移动（会复位滚动）
+      card.appendChild(procBox);
       procBox.hidden = false;
+      // 还原滚动：原来贴底就继续贴底（新事件时自动跟随），否则回到原来的位置
+      procBox.scrollTop = keepStick ? procBox.scrollHeight : keepTop;
     } else {
       procBox.hidden = true;
-      if (procBox.parentNode) procBox.parentNode.removeChild(procBox);
     }
   }
 }

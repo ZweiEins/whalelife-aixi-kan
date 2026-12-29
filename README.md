@@ -145,6 +145,12 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.26
+
+- **对话页直接看子代理（页内面板，不跳走）**：宿主控制台的「对话」页头部加了「子代理 N」入口，点开就在当前页展开面板：全部/运行中/已完成/失败筛选 → 点一条看过程 → 返回列表 → 返回对话，全程不离开 `#chat`、不开新标签。数据走插件自己的 `/plugins/buddy-credits/subagent/state|events`。
+- 面板前端源码放在 `webui/subagent-panel.js`（随包），由宿主 `core/ui/` 加载；宿主要动两处（index.html 引脚本 + `core/web.ts` 的 assets 白名单）。这两处已写进 `tools/wl-upgrade-patch.mjs` 的 6.6 段，**WL 升级后跑一次 `node tools/wl-upgrade-patch.mjs` 会自动补回**。
+- 修「看过程」滚轮滑到底后又跳回最顶：`renderCards()` 每 1.8 秒 `cards.innerHTML = ...` 重建卡片，过程框跟着旧卡片被销毁、`scrollTop` 被浏览器清零。现在重绘前先把过程框摘下并记下 `scrollTop`/是否贴底，重建后按原样复位。
+
 ### 0.1.25
 
 - **修豆包生图/长回答在子代理里失败**（`CDP 调用超时：Runtime.evaluate`，约 8 秒就挂）：`Cdp.send()` 一直用连接时的 8 秒超时，`eval(expr, timeoutMs)` 传进来的 `timeoutMs` 根本没生效（代码里 `...(timeoutMs ? {} : {})` 是个空操作）。现在 `send/eval` 会按传进来的超时等，生图/长文不再被 8 秒截断。
