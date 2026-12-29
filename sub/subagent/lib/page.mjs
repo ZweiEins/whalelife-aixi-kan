@@ -75,7 +75,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
   <button class="tab" data-pg="set">设置</button>
   <button class="tab" data-pg="doc">接入说明</button>
   <span style="flex:1 1 auto"></span>
-  <a class="tab" id="back-chat" href="/#chat" target="_top" title="回到 WL 的「对话」页（与鲸鲸聊天）" style="text-decoration:none;display:inline-flex;align-items:center">← 回到对话</a>
+  <a class="tab" id="back-chat" data-wl-hash="chat" href="/#chat" target="_top" title="回到 WL 的「对话」页（与鲸鲸聊天）" style="text-decoration:none;display:inline-flex;align-items:center">← 回到对话</a>
 </div>
 
 <section class="pg" id="pg-run">
@@ -94,7 +94,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <div style="flex:0 0 auto;align-self:flex-end"><button id="q-go" class="primary">运行</button></div>
     </div>
     <div id="q-model-note" class="tip" style="margin:2px 0 0"></div>
-    <p class="tip" style="margin:4px 0 0">这里的模型来自 WhaleLife 的「模型服务」配置；没有想要的模型，去 WL 的模型服务里添加 provider 和对话模型（或让你的 AI 帮你调 <code>/api/model-config</code> 加），加好后再回这里选。<a class="linkbtn" href="/#models" target="_top"><b>打开模型服务 →</b></a></p>
+    <p class="tip" style="margin:4px 0 0">这里的模型来自 WhaleLife 的「模型服务」配置；没有想要的模型，去 WL 的模型服务里添加 provider 和对话模型（或让你的 AI 帮你调 <code>/api/model-config</code> 加），加好后再回这里选。<a class="linkbtn" data-wl-hash="models" href="/#models" target="_top"><b>打开模型服务 →</b></a></p>
     <label class="f" for="q-task">任务说明</label>
     <textarea id="q-task" placeholder="例如：读 E:\\whalelife-main\\README.md，用三句话总结"></textarea>
     <div id="q-msg" class="tip" style="margin-top:6px"></div>
@@ -131,7 +131,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <div><label class="f" for="s-fallback">备用模型（一行一个，默认失败时按序换）</label><textarea id="s-fallback" style="min-height:52px"></textarea></div>
     </div>
     <p class="tip">模型本身归 WhaleLife 管：这里只列 WL 模型服务里<b>已启用、类型 chat、可调用</b>的对话模型，插件不自己配模型、也不内嵌增删。要新增/移除模型（反代或外部 API 都行），去 WL 的「模型服务」页做，或调 <code>/api/model-config</code>；加好回来刷新这个页面就能选。选 <code>doubao</code> 走豆包桌面端（不需要 WL 模型，一问一答、不带工具）。</p>
-    <div class="row"><div style="flex:0 0 auto"><a class="linkbtn" href="/#models" target="_top">打开模型服务 →</a></div><div id="s-models-count" class="tip"></div></div>
+    <div class="row"><div style="flex:0 0 auto"><a class="linkbtn" data-wl-hash="models" href="/#models" target="_top">打开模型服务 →</a></div><div id="s-models-count" class="tip"></div></div>
   </fieldset>
   <fieldset><legend>运行参数</legend>
     <div class="row">
@@ -194,7 +194,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
   </fieldset>
   <fieldset><legend>模型与花费</legend>
     <ul>
-      <li><b>模型从哪来</b>：子代理不自己配模型，用的是 WL「模型服务」里已启用的可调用对话模型（反代或外部 API 都行）。要加/删模型，去 WL 的「模型服务」页（<a class="linkbtn" href="/#models" target="_top">打开模型服务 →</a>）加 provider + 对话模型，或调 <code>/api/model-config</code>。</li>
+      <li><b>模型从哪来</b>：子代理不自己配模型，用的是 WL「模型服务」里已启用的可调用对话模型（反代或外部 API 都行）。要加/删模型，去 WL 的「模型服务」页（<a class="linkbtn" data-wl-hash="models" href="/#models" target="_top">打开模型服务 →</a>）加 provider + 对话模型，或调 <code>/api/model-config</code>。</li>
       <li>WL 里一个可调用模型都没有时，<code>subagent_run</code> 会报「没有可用的模型：……请先去模型服务加一个」。</li>
       <li>默认用设置里的默认模型（留空自动挑一个可用的）；<code>model</code> 参数可临时换；<b>调用失败时按 <code>fallbackModels</code> 实时换下一个模型</b>（比如某个反代挂了）。</li>
       <li>每次运行记录模型、步数、token（prompt / completion / cached），运行页与 <code>subagent_status</code> 里都能看。</li>
@@ -227,6 +227,16 @@ const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</
 const fmtMs = (ms) => ms == null ? "—" : (ms < 1000 ? Math.round(ms) + "ms" : (ms < 60000 ? (ms / 1000).toFixed(1) + "s" : Math.floor(ms / 60000) + "m" + Math.round((ms % 60000) / 1000) + "s"));
 const fmtK = (n) => n == null ? "0" : (n >= 10000 ? (n / 1000).toFixed(1) + "k" : String(n));
 const ST = { queued: "排队", running: "运行中", completed: "完成", failed: "失败", max_steps: "超步数", aborted: "无进展中止", cancelled: "取消", interrupted: "中断", timeout: "超时" };
+// 顶层控制台在哪：新版控制台路由在 /new#...，旧版在 /#...。
+// iframe 里的 href="/#chat"（根路径）在 /new 里点下去会把人甩回旧版控制台，
+// 所以按「上层把我嵌在哪」把 hash 路由改成绝对路径。只读本页 document.referrer
+// （浏览器给 iframe 自带的上层地址），不碰宿主 DOM、不读宿主全局变量；拿不到就退回 "/"。
+const WL_HOME = (() => { try { return new URL(document.referrer).pathname.replace(/[/]+$/, "") === "/new" ? "/new" : "/"; } catch { return "/"; } })();
+function syncWlLinks() {
+  document.querySelectorAll("a[data-wl-hash]").forEach((a) => {
+    a.setAttribute("href", WL_HOME + "#" + a.getAttribute("data-wl-hash"));
+  });
+}
 async function post(path, body) {
   const r = await fetch(API + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
   const j = await r.json().catch(() => ({}));
@@ -438,6 +448,7 @@ function fillModels(select, cfg) {
   else if (select.options.length) select.selectedIndex = 0;
 }
 
+syncWlLinks();
 // 运行页控件
 $("q-model").addEventListener("change", () => { RUN_FORM_TOUCHED = true; showModelNote(); });
 $("q-mode").addEventListener("change", () => { RUN_FORM_TOUCHED = true; });
@@ -456,7 +467,7 @@ function showDeepBanner() {
   if (!el) return;
   if (!DEEP_RUN) { el.hidden = true; return; }
   el.hidden = false;
-  el.innerHTML = '正在看 <b>' + esc(DEEP_RUN) + '</b> 的过程（从对话点过来的）。<a class=\"linkbtn\" href=\"/#chat\" target=\"_top\">← 回到对话</a>';
+  el.innerHTML = '正在看 <b>' + esc(DEEP_RUN) + '</b> 的过程（从对话点过来的）。<a class=\"linkbtn\" href=\"' + WL_HOME + '#chat\" target=\"_top\">← 回到对话</a>';
 }
 $("q-go").onclick = async () => {
   const task = $("q-task").value.trim();

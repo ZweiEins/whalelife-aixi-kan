@@ -2334,7 +2334,7 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
 .urow .uv{width:130px;text-align:right;color:var(--muted);white-space:nowrap}
 </style></head><body>
 <div class="wrap">
-<div class="tabs"><button data-tab="credits" class="on">积分</button><button data-tab="accounts">账号</button><button data-tab="models">模型</button><button data-tab="usage">消耗</button><a class="tab link" href="#plugin:buddy-credits%2Fsubagent" style="text-decoration:none;display:inline-flex;align-items:center">子代理 →</a></div>
+<div class="tabs"><button data-tab="credits" class="on">积分</button><button data-tab="accounts">账号</button><button data-tab="models">模型</button><button data-tab="usage">消耗</button><a class="tab link" data-wl-hash="plugin:buddy-credits%2Fsubagent" href="/#plugin:buddy-credits%2Fsubagent" target="_top" style="text-decoration:none;display:inline-flex;align-items:center">子代理 →</a></div>
 <div id="viewCredits">
 <div class="top">
   <span class="tools"><button id="refresh">刷新</button><button id="checkin">签到（全部）</button></span>
@@ -2393,6 +2393,16 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
 <div id="useList" class="grid">加载中…</div>
 </div>
 <script>
+// 页签里跳去别的插件页（「子代理 →」）必须改顶层控制台的 hash：
+// 相对 href="#" 在 iframe 里会按 iframe 自己的 URL 解析，结果只是本页原地打个 hash，跳不过去。
+// 宿主有两种外壳：旧版 /#...，新版 /new#...。document.referrer 是浏览器给 iframe 自带的上层地址，
+// 拿它判断外壳；不读宿主 DOM、不碰宿主全局变量，拿不到就退回 "/"。
+const WL_HOME = (() => { try { return new URL(document.referrer).pathname.replace(/[/]+$/, "") === "/new" ? "/new" : "/"; } catch { return "/"; } })();
+function syncWlLinks() {
+  document.querySelectorAll('a[data-wl-hash]').forEach((a) => {
+    a.setAttribute('href', WL_HOME + '#' + a.getAttribute('data-wl-hash'));
+  });
+}
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const rnd = (n) => Math.round(Number(n) * 100) / 100;
 const fmt = (n) => Number(n) >= 10000 ? (Math.round(Number(n) / 100) / 100) + ' 万' : String(rnd(n));
@@ -3186,6 +3196,7 @@ async function loadUsage(force){
 }
 document.getElementById('useRefresh').onclick = () => loadUsage(true);
 load(false);
+syncWlLinks();
 </script>
 </div></body></html>`;
 }
