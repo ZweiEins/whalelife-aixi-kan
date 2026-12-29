@@ -52,17 +52,19 @@ class Cdp {
       this.pending.clear();
     };
   }
-  send(method, params = {}) {
+  /** timeoutMs 省略 = 用连接的超时；长任务（豆包出图/长回答）要显式传大一点。 */
+  send(method, params = {}, timeoutMs) {
+    const wait = Number(timeoutMs) > 0 ? Number(timeoutMs) : this.timeoutMs;
     return new Promise((resolve) => {
       const i = ++this.id;
-      const timer = setTimeout(() => { this.pending.delete(i); resolve({ error: "CDP 调用超时：" + method }); }, this.timeoutMs);
+      const timer = setTimeout(() => { this.pending.delete(i); resolve({ error: "CDP 调用超时：" + method }); }, wait);
       this.pending.set(i, (m) => { clearTimeout(timer); resolve(m); });
       try { this.ws.send(JSON.stringify({ id: i, method, params })); }
       catch { clearTimeout(timer); this.pending.delete(i); resolve({ error: "CDP 发送失败" }); }
     });
   }
   async eval(expression, timeoutMs) {
-    const r = await this.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, ...(timeoutMs ? {} : {}) });
+    const r = await this.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, timeoutMs);
     if (r.error) throw new Error("CDP 出错：" + (typeof r.error === "string" ? r.error : JSON.stringify(r.error)));
     if (r.result?.exceptionDetails) {
       const d = r.result.exceptionDetails;
@@ -135,20 +137,32 @@ export async function doubaoAsk({ port = 9223, prompt, timeoutMs = 120000, useNe
         await new Promise((r) => setTimeout(r, 100));
       }
       if (!clicked) return JSON.stringify({ error: '没找到可用的发送按钮' });
+      // 豆包还在生成时，发送按钮存在且 aria-disabled=true（空输入则按钮不渲染，即 null）。
+      const generating = () => {
+        const b = document.querySelector('[data-testid="chat_input_send_button"]');
+        return !!b && b.getAttribute('aria-disabled') === 'true';
+      };
       const start = Date.now();
       const limit = ${Math.max(5000, Math.trunc(timeoutMs))};
-      let firstAt = 0, lastChange = 0, lastText = '', done = false;
+      let firstAt = 0, lastChange = 0, lastText = '', done = false, sawGen = false, stableSince = 0;
       while (Date.now() - start < limit) {
         const now = Date.now();
+        const gen = generating();
+        if (gen) sawGen = true;
         const cur = getReply();
         if (cur && cur !== before) {
           if (!firstAt) firstAt = now - start;
-          if (cur !== lastText) { lastText = cur; lastChange = now; }
-          else if (now - lastChange >= 500) { done = true; break; }
+          if (cur !== lastText) { lastText = cur; lastChange = now; stableSince = 0; }
+          else if (now - lastChange >= 500) {
+            // 文本 500ms 没变还不够：豆包出图/长回答会先吐一句、停好几秒再续。
+            // 必须同时确认「不在生成」才收工（0.1.24 之前只按文本稳定 => 早退 + 超时）。
+            if (!gen) { stableSince = stableSince || now; if (now - stableSince >= 200) { done = true; break; } }
+            else { stableSince = 0; }
+          }
         }
         await new Promise((r) => setTimeout(r, 100));
       }
-      return JSON.stringify({ done, reply: lastText, firstAt, waited: Date.now() - start });
+      return JSON.stringify({ done, reply: lastText, firstAt, waited: Date.now() - start, sawGen });
     })()`, timeoutMs + 20000);
 
     const out = JSON.parse(reply);

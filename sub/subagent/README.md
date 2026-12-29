@@ -116,6 +116,7 @@ hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组�
 - 设置里把默认模型或 `model` 参数设成 `doubao`，子代理就不走 `ctx.llm.chat`，而是把任务通过 CDP 丢给豆包桌面端，等回复当最终文本（**一问一答，不带工具**；不花反代积分，不需要 WL 模型）。
 - 豆包必须带 `--remote-debugging-port=9223` 启动；插件能检测 9223 通不通、有没有对话页，也能点「启动豆包（后台）」用 `Start-Process -WindowStyle Minimized` 带端口拉起（**后台/最小化能跑，不抢焦点**）。
 - 插件里的桥优化了等待：轮询 100ms + 文本稳定 500ms 就返回（原版 1500ms 轮询 + 连续两轮稳定 ≈ 4.5 秒）；实测 2.2 秒 vs 原版 5.3 秒（本机）。
+- **0.1.25 修**：`Cdp.send` 之前一直用连接的 8 秒超时，`eval(expr, timeoutMs)` 的 `timeoutMs` 没生效 → 生图/长回答 8 秒就被判「CDP 调用超时」。现在按传入超时等；且「结束」要同时满足「文本稳定 500ms」**和**「豆包不在生成」（`chat_input_send_button` 的 `aria-disabled` 不再是 `true`）——豆包出图会先吐一句停几秒再续，只看文本稳定会早退。实测出图 10.9–13.4 秒 `completed`。
 - 豆包签到走页面同源接口：`POST /alice/ug/campaign/landing/checkin`（scene=default），返回 `checked_in / continuous_days / reward_amount`；额度记录读 `/alice/ug/campaign/quotas/records/`。都在页面里 fetch（cookie 由豆包自己带，不外传）。面板有豆包卡片：状态、启动、一键签到、自动签到（可选）。
 
 ## 运行记录与过程轨迹
