@@ -254,7 +254,596 @@ await check("页面内联脚本：无变化时不重写 DOM（防 1.8s 轮询重
   assert.ok(!/\$\("cards"\)\.innerHTML\s*=/.test(inlineScript), "renderCards 仍在无条件重写 cards.innerHTML");
 });
 
+// ── 豆包图 → 图库 → QQ（gallery/qq 公开服务；群聊只入库给提示，不擅自发）──────────
+const QQIMG = await import("../lib/qqimage.mjs");
+
+await check("qqimage：按字节头认格式（png/jpeg/webp/gif）", () => {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+  const webp = Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBP")]);
+  const gif = Buffer.from("GIF89a");
+  assert.equal(QQIMG.sniffImage(png).mime, "image/png");
+  assert.equal(QQIMG.sniffImage(jpg).mime, "image/jpeg");
+  assert.equal(QQIMG.sniffImage(webp).mime, "image/webp");
+  assert.equal(QQIMG.sniffImage(gif).mime, "image/gif");
+  assert.equal(QQIMG.sniffImage(Buffer.from("hello")).mime, "");
+});
+
+await check("qqimage：图片 id = sha256 小写 hex（gallery 与 qq 都认这个）", () => {
+  const b = Buffer.from("abc");
+  assert.equal(QQIMG.imageId(b), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  assert.match(QQIMG.imageId(b), /^[a-f0-9]{64}$/);
+});
+
+await check("qqimage：只认 QQ 私聊，从 peer 里取 QQ 号（direct:<号>）", () => {
+  assert.equal(QQIMG.isQQSession({ channel: "qq" }), true);
+  assert.equal(QQIMG.isQQSession({ channel: "web" }), false);
+  assert.equal(QQIMG.isQQSession(undefined), false);
+  assert.equal(QQIMG.qqUserIdOf({ channel: "qq", peer: "direct:123456" }), "123456");
+  assert.equal(QQIMG.qqUserIdOf({ channel: "qq", peer: "group:123" }), "");
+  assert.equal(QQIMG.qqUserIdOf({ channel: "web", peer: "direct:123456" }), "");
+});
+
+await check("qqimage：认 QQ 群聊会话（group-chat / qq-group 两种渠道，peer=group:<群号>）", () => {
+  assert.equal(QQIMG.qqGroupIdOf({ channel: "group-chat", peer: "group:962935021" }), "962935021");
+  assert.equal(QQIMG.qqGroupIdOf({ channel: "group-chat-abc123", peer: "group:962935021" }), "962935021");
+  assert.equal(QQIMG.qqGroupIdOf({ channel: "qq-group", peer: "group:1109353325" }), "1109353325");
+  assert.equal(QQIMG.qqGroupIdOf({ channel: "qq-group-xyz", peer: "group:1109353325" }), "1109353325");
+  assert.equal(QQIMG.qqGroupIdOf({ channel: "qq", peer: "direct:502057295" }), "");
+  assert.equal(QQIMG.qqGroupIdOf({ channel: "web", peer: "group:962935021" }), "");
+  assert.equal(QQIMG.qqGroupIdOf({ channel: "group-chat", peer: "direct:502057295" }), "");
+  assert.equal(QQIMG.isGroupSession({ channel: "group-chat", peer: "group:962935021" }), true);
+  assert.equal(QQIMG.isGroupSession({ channel: "qq", peer: "direct:502057295" }), false);
+  assert.equal(QQIMG.isQQSession({ channel: "group-chat", peer: "group:962935021" }), false);
+});
+
+await check("qqimage：ingestInput / mediaParts / 回执解析", () => {
+  const buf = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const inp = QQIMG.ingestInput(buf, { name: "a.png" });
+  assert.equal(inp.base64, buf.toString("base64"));
+  assert.equal(inp.name, "a.png");
+  assert.deepEqual(inp.purposes, ["image"]);
+  assert.equal(inp.source, "subagent");
+  const parts = QQIMG.mediaParts(buf, QQIMG.imageId(buf));
+  assert.equal(parts.length, 1);
+  assert.equal(parts[0].type, "image");
+  assert.equal(parts[0].mime, "image/png");
+  assert.equal(parts[0].asMeme, false);
+  assert.equal(QQIMG.mediaParts(Buffer.from("x"), QQIMG.imageId(buf)), null);
+  assert.deepEqual(QQIMG.parseIngestResult({ id: QQIMG.imageId(buf) }).ok, true);
+  assert.equal(QQIMG.parseIngestResult({ id: "not-hex" }).ok, false);
+  assert.equal(QQIMG.parseSendReceipt({ status: "sent", confirmed: true, messageId: "m1" }).ok, true);
+  assert.equal(QQIMG.parseSendReceipt({ status: "not_submitted", confirmed: false, error: "白名单" }).ok, false);
+  // canRetry：只有 QQ 明确说能重试才透传
+  assert.equal(QQIMG.parseSendReceipt({ status: "not_submitted", confirmed: false, canRetry: true }).canRetry, true);
+  assert.equal(QQIMG.parseSendReceipt({ status: "uncertain", confirmed: false, canRetry: false }).canRetry, false);
+});
+
+await check("qqimage：actionId 稳定（同 run 同图永远同一个，防重）", () => {
+  assert.equal(QQIMG.actionIdFor("sa-1", 0), QQIMG.actionIdFor("sa-1", 0));
+  assert.notEqual(QQIMG.actionIdFor("sa-1", 0), QQIMG.actionIdFor("sa-1", 1));
+  assert.ok(QQIMG.actionIdFor("sa-1", 0).startsWith("subagent:"));
+});
+
+await check("qqimage：图库描述带上任务标题并截断（图库上限 500）", () => {
+  const d = QQIMG.galleryDescription({ label: "豆包生图", task: "画一只猫" });
+  assert.match(d, /豆包生图/);
+  assert.ok(d.length <= 400);
+  assert.match(QQIMG.galleryDescription({ task: "  画\n 一只\t猫  " }), /画 一只 猫/);
+  assert.match(QQIMG.galleryDescription({}), /子代理/);
+});
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+const fakeGallery = (calls, idOf) => ({ ingest: async (input, opts) => { calls.push({ input, opts }); return { id: idOf || QQIMG.imageId(PNG) }; } });
+const fakeQQ = (calls, receipt) => ({ outboundMediaApiVersion: "1.0.0", sendMedia: async (input, opts) => { calls.push({ input, opts }); return receipt || { status: "sent", confirmed: true, messageId: "qqm1" }; } });
+const qqSession = { channel: "qq", peer: "direct:502057295", id: "web_sess1" };
+const webSession = { channel: "web", peer: "web_sess", id: "web_sess1" };
+const groupSession = { channel: "group-chat", peer: "group:962935021", id: "grp_sess1" };
+
+await check("publishImages：网页会话 → 只入库，不碰 QQ，保留 [[img:本地路径]]", async () => {
+  const g = [], q = [];
+  const out = await QQIMG.publishImages({ runId: "sa-w", files: [{ path: "E:\\tmp\\a.png", buffer: PNG }], session: webSession, gallery: fakeGallery(g), qq: fakeQQ(q) });
+  assert.equal(g.length, 1);
+  assert.equal(q.length, 0);
+  assert.deepEqual(out.gallery.ids, [QQIMG.imageId(PNG)]);
+  assert.equal(out.qq, null);
+  assert.equal(out.stripImgMarks, false);
+  assert.equal(out.events.length, 1);
+  assert.equal(out.events[0].name, "gallery_ingest");
+  assert.equal(out.events[0].ok, true);
+  assert.equal(g[0].input.base64, PNG.toString("base64"));
+  assert.equal(g[0].input.source, "subagent");
+  assert.match(g[0].input.description, /子代理/);
+  assert.match(out.sendHint, /qq_send_gallery/);
+  assert.ok(out.sendHint.includes(QQIMG.imageId(PNG)));
+});
+
+await check("publishImages：QQ 群聊 → 入库但不擅自发，只给 group_chat_image 提示", async () => {
+  const g = [], q = [];
+  const out = await QQIMG.publishImages({ runId: "sa-g", files: [{ path: "E:\\tmp\\a.png", buffer: PNG }], session: groupSession, gallery: fakeGallery(g), qq: fakeQQ(q), groupTool: "group_chat_image" });
+  assert.equal(g.length, 1);
+  assert.equal(q.length, 0, "群聊不该自动发图");
+  assert.deepEqual(out.gallery.ids, [QQIMG.imageId(PNG)]);
+  assert.equal(out.qq, null);
+  assert.equal(out.stripImgMarks, false);
+  assert.match(out.sendHint, /962935021/);
+  assert.match(out.sendHint, /group_chat_image/);
+  assert.ok(out.sendHint.includes(QQIMG.imageId(PNG)));
+  // 没装群聊工具时按默认名写
+  const out2 = await QQIMG.publishImages({ runId: "sa-g2", files: [{ path: "a.png", buffer: PNG }], session: { channel: "qq-group", peer: "group:1109353325", id: "s" }, gallery: fakeGallery([]), qq: fakeQQ([]) });
+  assert.match(out2.sendHint, /group_chat_image/);
+  assert.match(out2.sendHint, /1109353325/);
+});
+
+await check("publishImages：QQ 私聊成功 → 入库 + 直发，去掉 [[img:本地路径]]", async () => {
+  const g = [], q = [];
+  const out = await QQIMG.publishImages({ runId: "sa-1", files: [{ path: "E:\\tmp\\a.png", buffer: PNG }], session: qqSession, gallery: fakeGallery(g), qq: fakeQQ(q) });
+  assert.equal(out.gallery.ids.length, 1);
+  assert.equal(out.qq.ok, true);
+  assert.equal(out.stripImgMarks, true);
+  assert.equal(out.sendHint, "", "已经发出去了就不再提示主模型发图");
+  assert.equal(g.length, 1);
+  assert.equal(q.length, 1);
+  assert.equal(q[0].input.sessionId, "web_sess1");
+  assert.equal(q[0].input.userId, "502057295");
+  assert.equal(q[0].input.parts[0].id, QQIMG.imageId(PNG));
+  assert.equal(q[0].input.parts[0].asMeme, false);
+  assert.ok(q[0].input.actionId.startsWith("subagent:sa-1:"));
+  assert.match(out.qq.note, /已发到你的 QQ 私聊/);
+});
+
+await check("publishImages：图库没装 → 网页照常（不进库也不报错）；QQ 私聊如实说明、不发送", async () => {
+  const q = [];
+  const w = await QQIMG.publishImages({ runId: "sa-w2", files: [{ path: "a.png", buffer: PNG }], session: webSession, gallery: undefined, qq: fakeQQ(q) });
+  assert.equal(w.gallery, null);
+  assert.equal(w.qq, null);
+  assert.equal(w.stripImgMarks, false);
+  assert.equal(w.events.length, 0, "没试图入库就不写事件");
+  const r = await QQIMG.publishImages({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: qqSession, gallery: undefined, qq: fakeQQ(q) });
+  assert.equal(r.qq.ok, false);
+  assert.match(r.qq.note, /图库/);
+  assert.equal(r.stripImgMarks, false);
+  assert.equal(q.length, 0);
+});
+
+await check("publishImages：QQ 没开放发图接口 → 已入库并给出 qq_send_gallery 提示", async () => {
+  const g = [];
+  const bad = { outboundMediaApiVersion: "0.9.0", sendMedia: async () => ({ status: "sent", confirmed: true }) };
+  const out = await QQIMG.publishImages({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: qqSession, gallery: fakeGallery(g), qq: bad });
+  assert.equal(out.gallery.ids.length, 1);
+  assert.equal(out.qq.ok, false);
+  assert.match(out.qq.note, /QQ/);
+  assert.equal(out.stripImgMarks, false);
+  assert.match(out.sendHint, /qq_send_gallery/);
+});
+
+await check("publishImages：图库或 QQ 抛异常都不连带（不 throw，只报原因）", async () => {
+  const q = [];
+  const bad = { ingest: async () => { throw new Error("图库忙"); } };
+  const r1 = await QQIMG.publishImages({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: qqSession, gallery: bad, qq: fakeQQ(q) });
+  assert.equal(r1.qq.ok, false);
+  assert.match(r1.qq.note, /入库失败/);
+  assert.equal(r1.stripImgMarks, false);
+  assert.equal(q.length, 0);
+  const g2 = [];
+  const badQQ = { outboundMediaApiVersion: "1.0.0", sendMedia: async () => { throw new Error("QQ 掉线"); } };
+  const r2 = await QQIMG.publishImages({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: qqSession, gallery: fakeGallery(g2), qq: badQQ });
+  assert.equal(r2.qq.ok, false);
+  assert.match(r2.qq.note, /发送失败/);
+  assert.equal(r2.stripImgMarks, false);
+  assert.equal(r2.gallery.ids.length, 1, "QQ 发失败也该记着已入库的 id");
+});
+
+await check("publishImages：QQ 回执未确认（not_submitted/uncertain）不算成功，也不去掉本地图标记", async () => {
+  const g = [], q = [];
+  const r = await QQIMG.publishImages({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: qqSession, gallery: fakeGallery(g), qq: fakeQQ(q, { status: "not_submitted", confirmed: false, error: "好友不在白名单" }) });
+  assert.equal(r.qq.ok, false);
+  assert.match(r.qq.note, /好友不在白名单/);
+  assert.equal(r.stripImgMarks, false);
+  // 结果不确定：提示里要求先查回执、别换 actionId 重发
+  const r2 = await QQIMG.publishImages({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: qqSession, gallery: fakeGallery(g), qq: fakeQQ(q, { status: "uncertain", confirmed: false, canRetry: false, error: "结果不确定" }) });
+  assert.equal(r2.qq.ok, false);
+  assert.equal(r2.qq.canRetry, false);
+  assert.match(r2.sendHint, /qq_gallery_delivery/);
+  assert.match(r2.sendHint, /禁止换 actionId 重发/);
+});
+
+await check("publishImages：多张图 → 每张一个 actionId，分别入库发送", async () => {
+  const g = [], q = [];
+  const PNG2 = Buffer.concat([PNG, Buffer.from([9])]);
+  const gal = { ingest: async (input) => { g.push(input); const b = Buffer.from(input.base64, "base64"); return { id: QQIMG.imageId(b) }; } };
+  const r = await QQIMG.publishImages({ runId: "sa-2", files: [{ path: "a.png", buffer: PNG }, { path: "b.png", buffer: PNG2 }], session: qqSession, gallery: gal, qq: fakeQQ(q) });
+  assert.equal(r.qq.ok, true);
+  assert.equal(r.gallery.ids.length, 2);
+  assert.equal(g.length, 2);
+  assert.equal(q.length, 2);
+  assert.notEqual(q[0].input.actionId, q[1].input.actionId);
+  assert.equal(q[0].input.parts[0].id, QQIMG.imageId(PNG));
+  assert.equal(q[1].input.parts[0].id, QQIMG.imageId(PNG2));
+});
+
+await check("publishImages：图库返回的 id 与字节不符 → 不发，别让 QQ 报难懂的错", async () => {
+  const q = [];
+  const wrongId = "0".repeat(64);
+  const r = await QQIMG.publishImages({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: qqSession, gallery: fakeGallery([], wrongId), qq: fakeQQ(q) });
+  assert.equal(r.qq.ok, false);
+  assert.match(r.qq.note, /不符/);
+  assert.equal(q.length, 0);
+});
+
+await check("publishImages：拿不到私聊对象（peer 不是 direct:<号>）→ 不发送", async () => {
+  const g = [], q = [];
+  const r = await QQIMG.publishImages({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: { channel: "qq", peer: "group:1", id: "s" }, gallery: fakeGallery(g), qq: fakeQQ(q) });
+  assert.equal(r.qq.ok, false);
+  assert.match(r.qq.note, /私聊对象/);
+  assert.equal(q.length, 0);
+});
+
+await check("deliverImagesToQQ：只对 QQ 私聊（其它会话返回 null）；入库失败时返回原因", async () => {
+  const g = [], q = [];
+  assert.equal(await QQIMG.deliverImagesToQQ({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: webSession, gallery: fakeGallery(g), qq: fakeQQ(q) }), null);
+  assert.equal(await QQIMG.deliverImagesToQQ({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: groupSession, gallery: fakeGallery(g), qq: fakeQQ(q) }), null);
+  const r = await QQIMG.deliverImagesToQQ({ runId: "sa-1", files: [{ path: "a.png", buffer: PNG }], session: qqSession, gallery: undefined, qq: fakeQQ(q) });
+  assert.equal(r.ok, false);
+  assert.match(r.note, /图库/);
+});
+
+
+// ── 联动：自我迭代（selfcare/loop）+ 自我唤醒（selfcare/wake）────────────
+const LK = await import("../lib/linkage.mjs");
+// 关键：index.ts 在模块加载时就算出 DATA / HOST_ROOT，所以必须在 import 之前把环境变量指好：
+//  → WL_SUBAGENT_DATA_DIR = 临时目录（假运行记录绝不写进真实插件 data/）
+//  → WL_SUBAGENT_HOST_ROOT = 空临时目录（没有 config.json，fire 必失败，绝不碰真实 WL 的自我唤醒）
+const e2eDataDir = await mkdtemp(join(tmpdir(), "wl-sub-selftest-data-"));
+const e2eHostDir = await mkdtemp(join(tmpdir(), "wl-sub-selftest-host-"));
+process.env.WL_SUBAGENT_DATA_DIR = e2eDataDir;
+process.env.WL_SUBAGENT_HOST_ROOT = e2eHostDir;
+const { apply: applyPlugin } = await import("../index.ts");
+
+await check("联动：loop_round 的四个字段（by / did / result）拼得对", () => {
+  const run = { id: "sa-1", model: "model_waygate_deepseek_v41_flash", label: "查插件清单", task: "读 plugins 目录", status: "completed", text: "一共 41 个插件。", error: "" };
+  const a = LK.buildLoopRoundArgs(run, " lp_abc ");
+  assert.equal(a.id, "lp_abc");
+  assert.equal(a.by, "子代理·waygate_deepseek_v41_flash");
+  assert.match(a.did, /查插件清单（完成）$/);
+  assert.equal(a.result, "一共 41 个插件。");
+  // 没模型名 / 没标题时的退化
+  const b = LK.buildLoopRoundArgs({ model: "", label: "", task: "干点活", status: "max_steps", error: "到步数上限（12 步）", text: "做到一半" }, "lp_1");
+  assert.equal(b.by, "子代理");
+  assert.match(b.did, /干点活（到步数上限）$/);
+  assert.match(b.result, /^【到步数上限】到步数上限（12 步）/);
+  assert.match(b.result, /已产出：做到一半/);
+});
+
+await check("联动：解析 loop_round 的返回（第 N 轮 / 失败 / 纯文本）", () => {
+  const p1 = LK.parseLoopRoundResult({ ok: true, result: { ok: true, result: "lp_abc 第 3/5 轮已记（子代理）。\n还差 2 轮。" } });
+  assert.equal(p1.ok, true); assert.equal(p1.round, 3); assert.equal(p1.maxRounds, 5);
+  const p2 = LK.parseLoopRoundResult({ ok: true, result: JSON.stringify({ ok: true, result: "lp_abc 第 7/10 轮已记（子代理）。" }) });
+  assert.equal(p2.round, 7);
+  const p3 = LK.parseLoopRoundResult({ ok: false, result: "需要审批；M0 暂不支持审批" });
+  assert.equal(p3.ok, false); assert.match(p3.note, /审批/);
+  const p4 = LK.parseLoopRoundResult({ ok: true, result: { ok: false, error: "没有这个 loop：lp_zzz" } });
+  assert.equal(p4.ok, false); assert.match(p4.note, /没有这个 loop/);
+});
+
+await check("联动：wake 参数按设置/显式解析（同步不 fire，除非显式 wake:true）", () => {
+  assert.deepEqual(LK.resolveWakeIntent(undefined, { wakeOnDone: false, wakeProfile: "main" }), { wanted: false, profile: "main", explicit: false });
+  assert.equal(LK.shouldFireWake({ intent: LK.resolveWakeIntent(undefined, { wakeOnDone: false }), isAsync: true }), false);
+  assert.equal(LK.shouldFireWake({ intent: LK.resolveWakeIntent(undefined, { wakeOnDone: true }), isAsync: true }), true);
+  assert.equal(LK.shouldFireWake({ intent: LK.resolveWakeIntent(undefined, { wakeOnDone: true }), isAsync: false }), false);
+  assert.equal(LK.shouldFireWake({ intent: LK.resolveWakeIntent(true, {}), isAsync: false }), true);
+  assert.equal(LK.shouldFireWake({ intent: LK.resolveWakeIntent(false, { wakeOnDone: true }), isAsync: true }), false);
+  assert.deepEqual(LK.resolveWakeIntent("p2", {}), { wanted: true, profile: "p2", explicit: true });
+  assert.equal(LK.buildWakeBody("sa-x", "main").source, "subagent");
+  assert.equal(LK.buildWakeBody("sa-x", "main").id, "sa-x");
+  assert.equal(LK.buildWakeBody("sa-x", "main").force, false);
+});
+
+await check("联动：loop 调不通/没装时也照常返回（带「未能记到自我迭代：…」并写 loop 事件）", async () => {
+  const evs = [];
+  const r1 = await LK.applyAfterRunLinks({
+    run: { id: "sa-e1", model: "m", label: "活", task: "活", status: "completed", text: "ok" }, loopId: "lp_1",
+    wake: { wanted: false, profile: "" }, isAsync: true,
+    callTool: async () => { throw new Error("工具不存在"); }, hasTool: () => true,
+    fireWake: async () => ({ ok: true, profile: "main" }), emit: async (e) => evs.push(e),
+  });
+  assert.equal(r1.loop.ok, false);
+  assert.match(r1.loop.note, /未能记到自我迭代：工具不存在/);
+  assert.equal(evs[0].type, "loop"); assert.equal(evs[0].ok, false); assert.equal(evs[0].id, "lp_1");
+  const r2 = await LK.applyAfterRunLinks({
+    run: { id: "sa-e2", status: "completed", text: "ok" }, loopId: "lp_2",
+    wake: { wanted: false, profile: "" }, isAsync: true,
+    callTool: async () => { throw new Error("不该被调用"); }, hasTool: () => false,
+    fireWake: async () => ({ ok: true, profile: "main" }), emit: async () => {},
+  });
+  assert.equal(r2.loop.ok, false);
+  assert.match(r2.loop.note, /selfcare\/loop）没装/);
+});
+
+await check("联动：先记 loop_round 再 fire 唤醒，顺序对；wake 失败不影响 loop 结果", async () => {
+  const order = [];
+  const evs = [];
+  const r = await LK.applyAfterRunLinks({
+    run: { id: "sa-o1", model: "model_x", label: "整理", task: "整理", status: "completed", text: "理好了" }, loopId: "lp_9",
+    wake: { wanted: true, profile: "main" }, isAsync: true,
+    callTool: async (name, args) => { order.push("call:" + name); assert.equal(args.id, "lp_9"); return { ok: true, result: { ok: true, result: "lp_9 第 2/5 轮已记（子代理·x）。" } }; },
+    hasTool: () => true,
+    fireWake: async (profile, runId) => { order.push("fire:" + profile + ":" + runId); return { ok: true, profile: "main" }; },
+    emit: async (e) => evs.push(e),
+  });
+  assert.deepEqual(order, ["call:loop_round", "fire:main:sa-o1"]);
+  assert.equal(r.loop.ok, true); assert.equal(r.loop.round, 2);
+  assert.match(r.loop.note, /已记第 2 轮/);
+  assert.equal(r.wake.ok, true);
+  assert.match(r.wake.note, /已叫醒 WL（分页 main）/);
+  assert.deepEqual(evs.map((e) => e.type), ["loop", "wake"]);
+  // wake 失败：loop 仍然 ok，wake 事件写原因
+  const r2 = await LK.applyAfterRunLinks({
+    run: { id: "sa-o2", status: "completed", text: "x" }, loopId: "lp_9", wake: { wanted: true, profile: "main" }, isAsync: true,
+    callTool: async () => ({ ok: true, result: { ok: true, result: "lp_9 第 3/5 轮已记（子代理）。" } }),
+    hasTool: () => true, fireWake: async () => { throw new Error("wake/fire 返回 HTTP 500"); }, emit: async () => {},
+  });
+  assert.equal(r2.loop.ok, true); assert.equal(r2.wake.ok, false);
+  assert.match(r2.wake.note, /未能叫醒：wake\/fire 返回 HTTP 500/);
+});
+
+// —— 用 mock 的 ctx 走一遍真的 apply(ctx)：全部隔离在临时目录，不碰真实 data/ 也不碰真实宿主 ——
+// 关键：WL_SUBAGENT_DATA_DIR 指临时目录（运行记录不写进插件 data/）；
+//       WL_SUBAGENT_HOST_ROOT 指一个空目录（没有 config.json → fire 必失败，绝不会打到真实 WL）。
+// 每个端到端用例都跑在同一个隔离环境里（DATA/HOST_ROOT 已指向临时目录）；
+// 这里只清掉上一轮留下的运行记录，让断言互不干扰。
+async function withIsolated(fn) {
+  for (const name of ["runs", "images"]) {
+    await rm(join(e2eDataDir, name), { recursive: true, force: true });
+  }
+  return await fn();
+}
+
+function makeCtx({ tools = ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node", "loop_round"], reply = "做完了", optionalServices = null } = {}) {
+  const names = [...tools];
+  const state = { registered: new Map(), calls: [], pages: [], apis: new Map(), optional: [], chat: null };
+  const toolList = () => names.map((n) => ({ type: "function", function: { name: n, description: n, parameters: { type: "object", properties: {} } } }));
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    config: { read: async () => ({}), save: async () => {} },
+    models: { list: () => [{ id: "model_test_chat", name: "测试模型", model: "test" }] },
+    llm: { chat: async (o) => (state.chat ? state.chat(o) : { text: reply, toolCalls: [] }) },
+    tools: {
+      list: () => toolList(),
+      register: (def) => { state.registered.set(def.name, def); return () => {}; },
+      call: async (name, args, session) => { state.calls.push({ name, args, session }); return { ok: false, result: `工具不存在：${name}` }; },
+    },
+    web: {
+      api: (path, handler) => { state.apis.set(path, handler); return () => {}; },
+      page: (p, h, o) => { state.pages.push({ p, o }); return () => {}; },
+    },
+    effect: () => () => {},
+  };
+  if (optionalServices) {
+    ctx.optional = (name, listener) => {
+      state.optional.push(name);
+      const service = optionalServices[name];
+      if (service) listener({ service, signal: new AbortController().signal, effect: (fn) => fn() });
+      return () => {};
+    };
+  }
+  return { ctx, state };
+}
+
+await check("端到端：传 loop + wait:false，异步跑完自动记一轮（返回体提示「跑完自动记到自我迭代」）", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx();
+    ctx.tools.call = async (name, args, session) => {
+      state.calls.push({ name, args, session });
+      if (name === "loop_round") return { ok: true, result: { ok: true, result: `${args.id} 第 4/5 轮已记（${args.by}）。` } };
+      return { ok: false, result: "nope" };
+    };
+    await applyPlugin(ctx);
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "干点小事", label: "小事", wait: false, loop: "lp_e2e" }, { permission: "full" }));
+    assert.equal(out.ok, true);
+    assert.match(out.note, /跑完自动记到自我迭代 lp_e2e/);
+    for (let i = 0; i < 80 && !state.calls.some((c) => c.name === "loop_round"); i++) await new Promise((r) => setTimeout(r, 50));
+    const hit = state.calls.find((c) => c.name === "loop_round");
+    assert.ok(hit, "异步跑完没调 loop_round");
+    assert.equal(hit.args.id, "lp_e2e");
+    assert.equal(hit.session.permission, "full");
+    const st = JSON.parse(await state.registered.get("subagent_status").run({ id: out.id }));
+    const loopEv = st.events.find((e) => e.type === "loop");
+    assert.ok(loopEv, "事件轨迹里没有 loop 事件");
+    assert.equal(loopEv.ok, true);
+    assert.equal(loopEv.round, 4);
+  });
+});
+
+await check("端到端：同步 wait:true 也记一轮，返回体里带「已记第 N 轮」", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "同步做完了" });
+    ctx.tools.call = async (name, args, session) => {
+      state.calls.push({ name, args, session });
+      if (name === "loop_round") return { ok: true, result: { ok: true, result: `${args.id} 第 1/3 轮已记（${args.by}）。` } };
+      return { ok: false, result: "nope" };
+    };
+    await applyPlugin(ctx);
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "同步活", label: "同步", loop: "lp_sync" }, { permission: "full" }));
+    assert.equal(out.ok, true);
+    assert.equal(out.status, "completed");
+    assert.equal(out.loop.ok, true);
+    assert.equal(out.loop.round, 1);
+    assert.match(out.note, /已记第 1 轮/);
+    const hit = state.calls.find((c) => c.name === "loop_round");
+    assert.ok(hit, "同步运行没调 loop_round");
+    assert.equal(hit.args.id, "lp_sync");
+    assert.equal(hit.args.by, "子代理·test_chat");
+  });
+});
+
+await check("端到端：到步数上限也照样记一轮（did/result 里带状态和错误）", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx();
+    let turn = 0;
+    state.chat = () => ({ text: "我继续读", toolCalls: [{ id: "c" + (turn++), name: "hands_read", arguments: JSON.stringify({ path: "a" + turn }) }] });
+    ctx.tools.call = async (name, args, session) => {
+      state.calls.push({ name, args, session });
+      if (name === "loop_round") return { ok: true, result: { ok: true, result: `${args.id} 第 2/9 轮已记（${args.by}）。` } };
+      return { ok: true, result: "文件内容" };
+    };
+    await applyPlugin(ctx);
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "读到上限", label: "超步数", loop: "lp_fail", max_steps: 2 }, { permission: "full" }));
+    assert.equal(out.status, "max_steps");
+    const hit = state.calls.find((c) => c.name === "loop_round");
+    assert.ok(hit, "max_steps 没记 loop_round");
+    assert.match(hit.args.did, /（到步数上限）$/);
+    assert.match(hit.args.result, /【到步数上限】/);
+    assert.equal(out.loop.ok, true);
+    assert.match(out.note, /已记第 2 轮/);
+  });
+});
+
+await check("端到端：不传 loop 就完全不调 loop_round，也不 fire 唤醒", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "普通回答" });
+    await applyPlugin(ctx);
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "普通活", label: "普通" }, { permission: "full" }));
+    assert.equal(out.status, "completed");
+    assert.equal(state.calls.some((c) => c.name === "loop_round"), false);
+    assert.equal(out.loop, undefined);
+    assert.equal(out.wake, undefined);
+    assert.equal(out.note, undefined);
+  });
+});
+
+await check("端到端：wake 插件没装（工具清单里没有 self_wake_status）→ 只记 wake 事件，运行照样成功", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "完事", tools: ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node", "loop_round"] });
+    await applyPlugin(ctx);
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "要叫醒的活", label: "叫醒", wait: false, wake: true, loop: "lp_w" }, { permission: "full" }));
+    assert.equal(out.ok, true);
+    assert.match(out.note, /跑完自动叫醒 WL/);
+    for (let i = 0; i < 80 && !state.calls.some((c) => c.name === "loop_round"); i++) await new Promise((r) => setTimeout(r, 50));
+    const st = JSON.parse(await state.registered.get("subagent_status").run({ id: out.id }));
+    const wakeEv = st.events.find((e) => e.type === "wake");
+    assert.ok(wakeEv, "事件轨迹里没有 wake 事件");
+    assert.equal(wakeEv.ok, false);
+    assert.match(wakeEv.note, /未能叫醒：.*selfcare\/wake）没装/);
+    assert.equal(st.run.status, "completed");
+  });
+});
+
+await check("端到端：同步默认不 fire（显式 wake:true 才会试一次，且必然失败在空宿主目录）", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "同步返回", tools: ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node", "self_wake_status", "loop_round"] });
+    state.registered.set("self_wake_status", {});
+    await applyPlugin(ctx);
+    const sync = JSON.parse(await state.registered.get("subagent_run").run({ task: "同步活", label: "同步", wake: true }, { permission: "full" }));
+    assert.equal(sync.wake.ok, false);
+    assert.match(sync.wake.note, /未能叫醒/);
+    assert.match(sync.wake.note, /config\.json/);
+    const sync2 = JSON.parse(await state.registered.get("subagent_run").run({ task: "同步活2" }, { permission: "full" }));
+    assert.equal(sync2.wake, undefined);
+  });
+});
+
+await check("端到端：设置 wakeOnDone 打开 → 异步跑完自动尝试 fire（空宿主目录 → 降级成 wake 事件）", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "异步完", tools: ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node", "self_wake_status", "loop_round"] });
+    ctx.config.read = async () => ({ wakeOnDone: true, wakeProfile: "main" });
+    await applyPlugin(ctx);
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "异步叫醒", wait: false }, { permission: "full" }));
+    assert.equal(out.ok, true);
+    assert.match(out.note, /跑完自动叫醒 WL/);
+    for (let i = 0; i < 80; i++) {
+      const st = JSON.parse(await state.registered.get("subagent_status").run({ id: out.id }));
+      if (st.events.some((e) => e.type === "wake")) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const st = JSON.parse(await state.registered.get("subagent_status").run({ id: out.id }));
+    const wakeEv = st.events.find((e) => e.type === "wake");
+    assert.ok(wakeEv, "设置 wakeOnDone 打开后异步跑完没有 wake 事件");
+    assert.equal(wakeEv.ok, false);
+    assert.match(wakeEv.note, /未能叫醒/);
+    assert.equal(st.run.status, "completed");
+  });
+});
+
+await check("页面：设置页有 wake 开关/分页输入，接入说明里有 loop / wake / 自我迭代 / 自我唤醒", () => {
+  const html = renderRunnerPage({ readme: "" });
+  assert.match(html, /id="s-wake-on-done"/);
+  assert.match(html, /id="s-wake-profile"/);
+  assert.match(html, /跑完联动（可选）/);
+  assert.match(html, /和自我迭代 \/ 自我唤醒拼起来/);
+  assert.match(html, /loop_round/);
+  assert.match(html, /selfcare\/wake\/fire/);
+  assert.match(html, /<code>loop<\/code>（自我迭代 loop id/);
+});
+
+await check("README 里写了 loop / wake / 两节联动说明", async () => {
+  const md = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  assert.match(md, /## 和自我迭代（selfcare\/loop）拼起来/);
+  assert.match(md, /## 和自我唤醒（selfcare\/wake）拼起来/);
+  assert.match(md, /`loop`/);
+  assert.match(md, /`wake`/);
+  assert.match(md, /loop_round/);
+  assert.match(md, /selfcare\/wake\/fire/);
+  assert.match(md, /wakeOnDone/);
+  assert.match(md, /wakeProfile/);
+  assert.match(md, /别再去自己调 `loop_round`|就别再自己调 `loop_round`/);
+});
+
 await rm(dir, { recursive: true, force: true });
+// ── 端到端：apply(ctx) 装配可选服务 + state.imageOut ──────────────────────────
+// 豆包后端在 startRun 里直接调 lib/doubao.mjs 的 doubaoAsk（要真连豆包 CDP 9223），离线测不了；
+// 所以这里只验「apply 的装配部分」，出图 → 入库 → 发 QQ 的链路由上面 publishImages 的用例覆盖。
+await check("端到端：apply(ctx) 装了 ctx.optional → state.imageOut 反映图库/QQ/群聊工具", async () => {
+  await withIsolated(async () => {
+    const g = [], q = [];
+    const { ctx, state } = makeCtx({
+      optionalServices: {
+        gallery: fakeGallery(g),
+        qq: fakeQQ(q),
+      },
+    });
+    await applyPlugin(ctx);
+    assert.deepEqual(state.optional.sort(), ["gallery", "qq"]);
+    const api = state.apis.get("/plugins/buddy-credits/subagent/state");
+    assert.ok(api, "没注册 /state 接口");
+    let body = null;
+    await api({}, { writeHead() {}, end(s) { body = s; } });
+    const j = JSON.parse(body);
+    assert.equal(j.ok, true);
+    assert.equal(j.imageOut.gallery, true);
+    assert.equal(j.imageOut.qq, true);
+  });
+});
+
+await check("端到端：图库/QQ 都没装 → state.imageOut 为 false，插件照样启动（不因可选依赖挂掉）", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx();
+    await applyPlugin(ctx);
+    // 老宿主没有 ctx.optional：不该抛、不该注册坏东西
+    assert.equal(state.optional.length, 0);
+    const api = state.apis.get("/plugins/buddy-credits/subagent/state");
+    let body = null;
+    await api({}, { writeHead() {}, end(s) { body = s; } });
+    const j = JSON.parse(body);
+    assert.equal(j.imageOut.gallery, false);
+    assert.equal(j.imageOut.qq, false);
+  });
+});
+
+await check("端到端：图库服务坏了（ingest 抛）→ apply 仍 active，state.imageOut 只看接口在不在", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ optionalServices: { gallery: { ingest: async () => { throw new Error("图库忙"); } } } });
+    await applyPlugin(ctx);
+    const api = state.apis.get("/plugins/buddy-credits/subagent/state");
+    let body = null;
+    await api({}, { writeHead() {}, end(s) { body = s; } });
+    const j = JSON.parse(body);
+    assert.equal(j.ok, true);
+    assert.equal(j.imageOut.gallery, true);
+    assert.equal(j.imageOut.qq, false);
+  });
+});
+
 console.log("");
 console.log(`结果：${pass} 项通过，${fail} 项失败`);
 process.exit(fail ? 1 : 0);

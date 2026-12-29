@@ -11,9 +11,15 @@ import { normalizeConfig, validateConfigInput } from "./lib/config.mjs";
 import { RunStore, newRunId, validRunId, summarize, truncateBytes } from "./lib/store.mjs";
 import { runLoop, buildSystemPrompt } from "./lib/loop.mjs";
 import { doubaoStatus, doubaoAsk, doubaoCheckin, doubaoCheckinStatus, launchDoubao } from "./lib/doubao.mjs";
+import { applyAfterRunLinks, fireSelfWake, hostEndpoint, linkNotes, resolveWakeIntent } from "./lib/linkage.mjs";
+import { galleryDescription, publishImages } from "./lib/qqimage.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const DATA = join(HERE, "data");
+/** 宿主根：sub/subagent -> plugins/buddy-credits -> plugins -> 宿主根（读 config/config.json 找 web.port）。
+ *  WL_SUBAGENT_HOST_ROOT 只是自测用：指到临时目录，别碰真实宿主的 config。 */
+const HOST_ROOT = process.env.WL_SUBAGENT_HOST_ROOT?.trim() || join(HERE, "..", "..", "..", "..");
+/** 自测用：WL_SUBAGENT_DATA_DIR 指到临时目录，别把假运行写进真实 data/。 */
+const DATA = process.env.WL_SUBAGENT_DATA_DIR?.trim() || join(HERE, "data");
 const RUNS_DIR = join(DATA, "runs");
 const CHECKIN_FILE = join(DATA, "checkin.json");
 const DOUBAO_MODEL_ID = "doubao";
@@ -23,8 +29,8 @@ const RUN_PAGE = "/plugins/buddy-credits/subagent/";
 const IMAGES_DIR = join(DATA, "images");
 /** 豆包生图只给图床 URL（不是本地文件）；WL 的对话里要 [[img:本地路径]] 才能显示，
  *  所以把它下载到插件 data/images/（在宿主的 /api/media 允许根 plugins/ 下）。 */
-async function saveDoubaoImages(urls: string[]): Promise<string[]> {
-  const saved: string[] = [];
+async function saveDoubaoImages(urls: string[]): Promise<{ path: string; buffer: Buffer }[]> {
+  const saved: { path: string; buffer: Buffer }[] = [];
   if (!urls || !urls.length) return saved;
   await mkdir(IMAGES_DIR, { recursive: true });
   for (const url of urls.slice(0, 6)) {
@@ -42,7 +48,7 @@ async function saveDoubaoImages(urls: string[]): Promise<string[]> {
       const name = "doubao-" + Date.now().toString(36) + "-" + (saved.length + 1) + "." + ext;
       const file = join(IMAGES_DIR, name);
       await writeFile(file, buf);
-      saved.push(file);
+      saved.push({ path: file, buffer: buf });
     } catch { /* 单张失败不影响整次运行 */ }
   }
   return saved;
@@ -69,9 +75,19 @@ type Run = {
   tools: string[];
   truncated?: boolean;
   origin?: string;
+  /** 记到哪个自我迭代循环（selfcare/loop 的 loop id）。 */
+  loop?: string;
+  /** 跑完要不要叫醒 WL：undefined 听设置 wakeOnDone，true/false 是这次显式说的。 */
+  wake?: boolean | string;
+  /** 豆包图进了图库的 id（网页和 QQ 会话都会记）。 */
+  galleryIds?: string[];
+  /** QQ 私聊发图的回执（这次运行往 QQ 发了图）。 */
+  qqImage?: { ok: boolean; galleryIds: string[]; status?: string; canRetry?: boolean; note: string; detail?: string; ms?: number };
+  /** 给主模型的发图提示（图已入图库时怎么写 qq_send_gallery / group_chat_image / qq_group_image）。 */
+  sendHint?: string;
 };
 
-type Live = { run: Run; controller: AbortController; queue: (() => void)[] };
+type Live = { run: Run; controller: AbortController; queue: (() => void)[]; loopDone?: Promise<any>; syncWait?: boolean };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -79,7 +95,17 @@ export async function apply(ctx: Context) {
   const logger = ctx.logger;
   const store = new RunStore(RUNS_DIR, logger);
   const live = new Map<string, Live>();
+  /** 别的插件的公开服务（可选）：gallery=图库、qq=QQ。只当它们装着且开放了对应接口时才用。 */
+  const optionalServices: { gallery?: any; qq?: any } = {};
+  try {
+    if (typeof (ctx as any).optional === "function") {
+      (ctx as any).optional("gallery", (b: any) => { optionalServices.gallery = b && !b.signal?.aborted ? b.service : undefined; });
+      (ctx as any).optional("qq", (b: any) => { optionalServices.qq = b && !b.signal?.aborted ? b.service : undefined; });
+    }
+  } catch { /* 老宿主没有 ctx.optional：QQ 发图功能自动不生效，其它照旧 */ }
   const sessionPerms = new Map<string, string>();
+  /** 这次运行是从哪个会话来的（channel/peer/id），QQ 发图要用它。 */
+  const sessionCtxs = new Map<string, any>();
   const autoChains = new Map<string, string[]>();
   const queue: string[] = [];
   let running = 0;
@@ -162,6 +188,54 @@ export async function apply(ctx: Context) {
   const pushEvent = async (id: string, ev: any) => {
     try { await store.appendEvent(id, ev); } catch { /* 轨迹写失败不影响运行 */ }
   };
+  /** 读宿主地址/密码，投一轮自我唤醒（不抛；失败只在事件和返回里说）。 */
+  const fireWake = async (profile: string, runId: string) => {
+    try {
+      const ep = await hostEndpoint(HOST_ROOT);
+      return await fireSelfWake({ base: ep.base, password: ep.password, profile, runId });
+    } catch (error: any) {
+      return { ok: false, profile: "", reason: String(error?.message ?? error).slice(0, 160) };
+    }
+  };
+  /** 跑完的联动：先记 loop_round，再 fire 叫醒。任何失败都不影响这次运行的成败。 */
+  const runLinks = (run: Run, isAsync: boolean) => applyAfterRunLinks({
+    run,
+    loopId: String(run.loop ?? "").trim(),
+    wake: resolveWakeIntent(run.wake, cfg),
+    isAsync,
+    callTool: (name: string, args2: any) => ctx.tools.call(name, args2, { permission: "full" } as any),
+    hasTool: (name: string) => handsAvailable().includes(name),
+    fireWake,
+    emit: (ev: any) => pushEvent(run.id, ev),
+  });
+  /** 去掉文本里指向本机路径的 [[img:...]]（QQ 发图成功后用，免得主对话再把标记当文字贴一遍）。 */
+  const stripLocalImgMarks = (text: string) =>
+    String(text || "").replace(/\n*\[\[img:([^\]]*)\]\]/g, (whole: string, p: string) => (/^[A-Za-z]:[\\/]|^[\\/]/.test(p) ? "" : whole)).replace(/\n{3,}/g, "\n\n").trim();
+
+  /** 群聊发图工具名：装了哪个群聊插件就用它的工具（都不装则留空，提示里按默认名写）。 */
+  const groupImageTool = () => {
+    const names = handsAvailable();
+    if (names.includes("group_chat_image")) return "group_chat_image";
+    if (names.includes("qq_group_image")) return "qq_group_image";
+    return "";
+  };
+
+  /** 豆包出图后：先入图库（网页 / QQ 私聊 / QQ 群聊都做），QQ 私聊再直接发出去。
+   *  流程本身在 lib/qqimage.mjs（纯函数、可离线自测）；这里只把可选服务的当前绑定喂进去。
+   *  任何失败都不抛、不影响这次子代理运行的成败。 */
+  const publishRunImages = async (run: Run, files: { path: string; buffer: Buffer }[], session: any, groupTool = "") =>
+    publishImages({
+      runId: run.id,
+      files,
+      session,
+      description: galleryDescription({ label: run.label, task: run.task }),
+      gallery: optionalServices.gallery,
+      gallerySignal: ctx.signal,
+      qq: optionalServices.qq,
+      qqSignal: ctx.signal,
+      groupTool,
+    });
+
   const saveRun = async (run: Run) => {
     try { await store.save(run); } catch (e: any) { logger.warn("子代理：保存运行记录失败", { id: run.id, error: String(e?.message ?? e) }); }
   };
@@ -184,6 +258,7 @@ export async function apply(ctx: Context) {
     await updateRun(run);
     await pushEvent(run.id, { at: Date.now(), type: "queued_done", note: "开始执行" });
 
+    const runSession = sessionCtxs.get(run.id) || undefined;
     const effectiveTools = toolsForMode(run.tools, run.mode);
     const defs = toolDefs(effectiveTools);
     const missing = effectiveTools.filter((n) => !handsAvailable().includes(n));
@@ -195,6 +270,7 @@ export async function apply(ctx: Context) {
       run.durationMs = run.ended - run.started;
       await updateRun(run);
       await pushEvent(run.id, { at: Date.now(), type: "error", note: msg });
+      slot.loopDone = runLinks(run, !slot.syncWait).catch(() => null);
       finish(slot);
       return;
     }
@@ -219,8 +295,32 @@ export async function apply(ctx: Context) {
         if (imgUrls.length) {
           const files = await saveDoubaoImages(imgUrls);
           if (files.length) {
-            finalText = (finalText ? finalText + "\n\n" : "") + files.map((p) => "[[img:" + p + "]]").join("\n");
-            await pushEvent(run.id, { at: Date.now(), type: "tool", name: "doubao_image_save", ok: true, ms: 0, args: imgUrls.length + " 张图", result: files.join(" , "), step: 1 });
+            finalText = (finalText ? finalText + "\n\n" : "") + files.map((p) => "[[img:" + p.path + "]]").join("\n");
+            await pushEvent(run.id, { at: Date.now(), type: "tool", name: "doubao_image_save", ok: true, ms: 0, args: imgUrls.length + " 张图", result: files.map((p) => p.path).join(" , "), step: 1 });
+            // 先入图库（gallery.ingest，公开服务）——网页 / QQ 私聊 / QQ 群聊都一样入库，拿到图库 id。
+            // QQ 私聊再直接经 QQ 公开服务发出去；群聊不擅自发（群内发图要显式调工具），只写提示。
+            const pub = await publishRunImages(run, files, runSession, groupImageTool());
+            for (const ev of pub.events) {
+              await pushEvent(run.id, { at: Date.now(), type: "tool", name: ev.name, ok: ev.ok === true, ms: 0, args: String(files.length) + " 张图", result: ev.result, step: 1 });
+            }
+            if (pub.gallery?.ids?.length) {
+              run.galleryIds = pub.gallery.ids;
+              // 网页端靠这条 [[img:本地路径]] 显示图；QQ 私聊发成功后下面会把它去掉。
+              finalText = finalText + "\n\n" + "（图已入图库，id：" + pub.gallery.ids.join("、") + "）";
+            }
+            if (pub.qq) {
+              run.qqImage = pub.qq;
+              if (pub.note) finalText = finalText + "\n\n" + pub.note;
+              await pushEvent(run.id, { at: Date.now(), type: "tool", name: "qq_send_image", ok: pub.qq.ok === true, ms: pub.qq.ms || 0, args: String(files.length) + " 张图", result: pub.qq.detail || pub.qq.note, step: 1 });
+              if (pub.stripImgMarks) {
+                // QQ 里图片已经发出去了：把本地路径标记从文本里去掉，别再让主对话贴一遍 [[img:...]]
+                finalText = stripLocalImgMarks(finalText);
+              }
+            }
+            if (pub.sendHint) {
+              run.sendHint = pub.sendHint;
+              finalText = finalText + "\n\n" + pub.sendHint;
+            }
           }
         }
         run.text = finalText;
@@ -286,6 +386,11 @@ export async function apply(ctx: Context) {
       run.durationMs = run.ended - run.started;
       await updateRun(run);
       await pushEvent(run.id, { at: Date.now(), type: "end", status: run.status, ms: run.durationMs, steps: run.steps, usage: run.usage });
+      // 跑完的联动（自我迭代记账 → 自我唤醒）：失败只在事件里记一笔，绝不影响这次运行。
+      slot.loopDone = runLinks(run, !slot.syncWait).catch((e: any) => {
+        logger.warn("子代理：跑完联动出错（不影响运行结果）", { id: run.id, error: String(e?.message ?? e) });
+        return null;
+      });
       finish(slot);
     }
   };
@@ -293,6 +398,7 @@ export async function apply(ctx: Context) {
   const finish = (slot: Live) => {
     running = Math.max(0, running - 1);
     live.delete(slot.run.id);
+    sessionCtxs.delete(slot.run.id);
     for (const fn of slot.queue.splice(0)) fn();
     pump();
   };
@@ -325,10 +431,13 @@ export async function apply(ctx: Context) {
       mode,
       tools,
       origin: origin || undefined,
+      loop: String(args?.loop ?? "").trim().slice(0, 80) || undefined,
+      wake: args?.wake === undefined ? undefined : (typeof args.wake === "string" ? args.wake.trim().slice(0, 64) : args.wake === true),
     };
     const slot: Live = { run, controller: new AbortController(), queue: [] };
     live.set(id, slot);
     if (session?.permission) sessionPerms.set(id, String(session.permission));
+    if (session) sessionCtxs.set(id, { channel: session.channel, peer: session.peer, id: session.id, account: session.account });
     if ((pick as any).auto && Array.isArray((pick as any).chain)) autoChains.set(id, [...(pick as any).chain]);
     return { slot, run, pick };
   };
@@ -343,23 +452,33 @@ export async function apply(ctx: Context) {
     pump();
 
     const wait = args?.wait !== false;
+    const wakeIntent = resolveWakeIntent(args?.wake, cfg);
+    const loopId = String(args?.loop ?? "").trim();
     if (!wait) {
+      const bits = ["异步运行中"];
+      if (loopId) bits.push(`跑完自动记到自我迭代 ${loopId}`);
+      if (wakeIntent.wanted) bits.push("跑完自动叫醒 WL");
       return {
         ok: true,
         id: run.id,
         status: live.get(run.id)?.run.status || run.status,
         model: run.model,
         backend: run.backend,
-        note: "异步运行中。结果不会自动发回对话，用 subagent_status（id 或不带 id）或 subagent_list 查。",
+        note: bits.join("；") + "。结果不会自动发回对话，用 subagent_status（id 或不带 id）或 subagent_list 查。",
+        loop: loopId || undefined,
+        wake: wakeIntent.wanted ? (wakeIntent.profile || "(第一个分页)") : undefined,
       };
     }
     // 同步等结果：跟 run 对象绑定，结束后 resolve
+    slot.syncWait = true;
     const done = new Promise<void>((resolve) => {
       slot.queue.push(resolve);
       if (!live.has(run.id)) resolve();
     });
     await done;
     const latest = (await store.list().then((rows: Run[]) => rows.find((r) => r.id === run.id))) || run;
+    // 等这一步的联动做完再返回，调用方拿到的就已包含「记到第几轮 / 叫醒没」。
+    const links = (await slot.loopDone) || null;
     return {
       ok: latest.status === "completed",
       id: latest.id,
@@ -370,13 +489,19 @@ export async function apply(ctx: Context) {
       text: latest.text,
       error: latest.error,
       durationMs: latest.durationMs,
+      ...(latest.galleryIds?.length ? { galleryIds: latest.galleryIds } : {}),
+      ...(latest.qqImage ? { qqImage: latest.qqImage } : {}),
+      ...(latest.sendHint ? { sendHint: latest.sendHint } : {}),
+      ...(links?.loop ? { loop: { id: links.loop.id, ok: links.loop.ok, round: links.loop.round, note: links.loop.note } } : {}),
+      ...(links?.wake ? { wake: { ok: links.wake.ok, profile: links.wake.profile, note: links.wake.note } } : {}),
+      ...(linkNotes(links).length ? { note: linkNotes(links).join("；") } : {}),
     };
   };
 
   // ── 注册工具 ────────────────────────────────────────
   ctx.tools.register({
     name: "subagent_run",
-    description: "派一个子代理：在独立上下文里用指定模型跑一件事，把最终结果交回来。适合机械活（大范围搜索、读一堆文件、整理归类、代码审查）、需要干净上下文的长调查；简单问答、要你亲自和用户来回确认的事别派。可以一次同时开多个（每个都会返回独立 id），也可以用 wait:false 异步开来后各干各的。默认只读；改文件要显式 mode=\"workspace-write\"。工具（读/写/命令）经「手」插件执行，不传则用设置里的工具清单/tools 参数覆盖。模型来自 WL「模型服务」里已启用的可调用对话模型（没有就去模型服务加一个，或 model=\"doubao\" 走豆包桌面端）。",
+    description: "派一个子代理：在独立上下文里用指定模型跑一件事，把最终结果交回来。适合机械活（大范围搜索、读一堆文件、整理归类、代码审查）、需要干净上下文的长调查；简单问答、要你亲自和用户来回确认的事别派。可以一次同时开多个（每个都会返回独立 id），也可以用 wait:false 异步开来后各干各的。默认只读；改文件要显式 mode=\"workspace-write\"。工具（读/写/命令）经「手」插件执行，不传则用设置里的工具清单/tools 参数覆盖。模型来自 WL「模型服务」里已启用的可调用对话模型（没有就去模型服务加一个，或 model=\"doubao\" 走豆包桌面端）。可选联动（默认都不开）：传 loop=<loopId> 会在这次运行结束后自动调 loop_round 记一轮（记不上不影响运行，结果里会写「未能记到自我迭代：…」；用了它就**别**在主会话里再自己调 loop_round，免得记两轮）；传 wake:true 会在跑完后调自我唤醒（selfcare/wake）的 fire 叫醒 WL（异步运行默认就会叫醒，见设置 wakeOnDone）。",
     schema: {
       type: "object",
       properties: {
@@ -387,6 +512,8 @@ export async function apply(ctx: Context) {
         mode: { type: "string", description: "read-only（默认，只读）或 workspace-write（可写）" },
         tools: { type: "array", items: { type: "string" }, description: "本次允许的工具名（可选，省略用设置里的）" },
         wait: { type: "boolean", description: "true（默认）同步等结果；false 立刻返回 id，结果稍后自己查" },
+        loop: { type: "string", description: "自我迭代（selfcare/loop）的 loop id：这次跑完自动调 loop_round 记一轮（by=子代理、did=标题+状态、result=最终结果）。用了它主会话就别再自己调 loop_round" },
+        wake: { type: ["boolean", "string"], description: "跑完要不要叫醒 WL（selfcare/wake 的 fire）。不传：听设置 wakeOnDone（默认关）；true：叫醒；false：不叫；也可以直接填分页 id" },
       },
       required: ["task"],
     },
@@ -585,6 +712,12 @@ export async function apply(ctx: Context) {
         last: rows[0] ? { id: rows[0].id, status: rows[0].status, at: rows[0].started, label: rows[0].label, task: summarize(rows[0].task, 60) } : null,
         doubao: await doubaoProbe(),
         checkin: await readCheckin(),
+        // 发图要用的公开服务在不在：图库入库（谁都做）+ QQ 私聊直发；群聊只入库、不直发（见 README）。
+        imageOut: {
+          gallery: !!(optionalServices.gallery && typeof optionalServices.gallery.ingest === "function"),
+          qq: !!(optionalServices.qq && optionalServices.qq.outboundMediaApiVersion === "1.0.0" && typeof optionalServices.qq.sendMedia === "function"),
+          groupTool: groupImageTool() || undefined,
+        },
         runs: rows.slice(0, 30).map((r) => ({ ...r, text: undefined })),
       });
     } catch (error: any) {
@@ -630,6 +763,7 @@ export async function apply(ctx: Context) {
         slot.run.durationMs = slot.run.ended - slot.run.started;
         await saveRun(slot.run);
         await pushEvent(id, { at: Date.now(), type: "end", status: "cancelled", note: "排队中被取消" });
+        slot.loopDone = runLinks(slot.run, true).catch(() => null);
         finish(slot);
         return json(res, 200, { ok: true, id, status: "cancelled" });
       }

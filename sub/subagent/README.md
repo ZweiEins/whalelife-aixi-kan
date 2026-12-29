@@ -25,6 +25,30 @@
 
 控制台在「插件管理 → WorkBuddy」里，顶部页签会多出「子代理」；页面路径 `/plugins/buddy-credits/subagent/`。页签：**运行 / 设置 / 接入说明**。
 
+## 和自我迭代（selfcare/loop）拼起来
+
+社区插件「自我迭代」（`selfcare/loop`，作者 SSSSmallSlimeSmile）会按设置每 10 分钟往主会话推一轮「下一轮」，主会话自己决定这轮自己干还是派给子代理。子代理这边**不改 selfcare**，只用它的公开工具 `loop_round` 记账：
+
+- 主会话调用：`subagent_run({ task, loop: "<loopId>", wait: false })`（`loop` 就是 selfcare 给的 loop id，比如 `lp_xxx`）。
+- 这次运行结束后——不管 `completed` / `failed` / `max_steps` / `cancelled` / `timeout`——子代理会自动调
+  `loop_round({ id: "<loopId>", by: "子代理"（或 "子代理·<模型>"）, did: "<label 或任务摘要>（<状态>）", result: "<最终文本摘要 / 失败原因>" })` 记一轮。
+- **防重复记账**：用了 `loop` 参数、且自动记成功了，结果里会明确写「已记第 N 轮」。**用了 `loop` 参数，主会话就别再自己调 `loop_round`**，否则同一个 loop 会被记两轮（一轮子代理、一轮主会话）。
+- 失败也不拖累运行：loop 插件没装 / loop id 不存在 / loop 已经结束 / `loop_round` 调用失败，只在结果里留一句「未能记到自我迭代：…」并在这条运行的事件轨迹里写一条 `loop` 事件（哪个 loop、成功没），**子代理这次运行本身照样算数**。
+- 边界档 `careful`（谨）那一档 selfcare 明确说「不派无头 agent」，我们也不派——那档轮次里别把活丢给子代理；`normal` / `loose` 才用这条联动。
+- 没传 `loop` 的调用：行为跟以前完全一样，不会去碰 selfcare。
+- 设置页的「接入说明」里也写了同一段。
+
+## 和自我唤醒（selfcare/wake）拼起来
+
+社区插件「自我唤醒」（`selfcare/wake`）每个开着的分页到点会往主会话丢一轮输入，也提供公开接口 `POST /plugins/selfcare/wake/fire`（`{ profile?, source?, id?, force? }`，立刻回 202）可以叫醒它。子代理用的是这个：
+
+- 异步运行（`wait:false`）结束时（`completed` / `failed` / `max_steps` / `cancelled` / `timeout` 都算）会发一次
+  `POST /plugins/selfcare/wake/fire`，body：`{ "profile": <设置 wakeProfile 或空>, "source": "subagent", "id": "<runId>", "force": false }`——让主会话那边醒来读结果。
+- 同步（`wait:true`）默认**不**叫醒（调用方本来就在等结果）；要叫就在那次调用里明确 `wake: true`。
+- 顺序：**先记 `loop_round`，再 fire 唤醒**——被叫醒的那一轮看到的是已经记好的账。
+- 没装 / 没启用 / 登录失败 / 返回非 2xx / 分页不存在：只记一条 `wake` 事件（成功没、原因），结果里带「已叫醒 WL」或「未能叫醒：…」，**不影响子代理本身**。
+- 插件地址和密码从宿主 `config/config.json` 的 `web.host` / `web.port` / `web.password` 读，不硬编码端口。
+- 这一整套和「无头代理 + 自我唤醒」是同一个套路（无头代理是终态时 POST fire）；不改 selfcare，也不改 agents 插件。
 ## 和「无头代理」（agents）的区别
 
 | | 无头代理（agents） | 子代理（subagent） |
@@ -51,7 +75,7 @@
 
 | 工具 | 危险级 | 干什么 | 参数 |
 |---|---|---|---|
-| `subagent_run` | ask | 派一个子代理（同步等结果，或 `wait:false` 异步） | `task`（必填）、`label`、`model`、`max_steps`、`mode`、`tools`、`wait` |
+| `subagent_run` | ask | 派一个子代理（同步等结果，或 `wait:false` 异步） | `task`（必填）、`label`、`model`、`max_steps`、`mode`、`tools`、`wait`、`loop`（自我迭代 loop id，跑完自动记一轮）、`wake`（跑完叫醒 WL：true/false 或分页 id） |
 | `subagent_status` | safe | 看状态/结果/过程；`id` 省略列全部 + 今日花费 | `id?` |
 | `subagent_list` | safe | 列最近几次（摘要） | `limit?` |
 | `subagent_stop` | ask | 停一个（排队中的直接取消，运行中的中止） | `id` |
@@ -88,6 +112,8 @@
 | `doubao.autoStart` | true | 需要时由插件后台拉起豆包 |
 | `doubao.autoCheckin` | false | 自动签到 |
 | `doubao.checkinTime` | `08:00` | 每天时间（HH:MM） |
+| `wakeOnDone` | false | 异步运行（`wait:false`）跑完自动叫醒 WL（调自我唤醒 selfcare/wake 的 fire）|
+| `wakeProfile` | 空 | 叫醒哪个自我唤醒分页（profile id）；空 = 第一个分页 |
 
 ## 权限与工具集
 
@@ -118,10 +144,18 @@ hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组�
 - 插件里的桥优化了等待：轮询 100ms + 文本稳定 500ms 就返回（原版 1500ms 轮询 + 连续两轮稳定 ≈ 4.5 秒）；实测 2.2 秒 vs 原版 5.3 秒（本机）。
 - **0.1.25 修**：`Cdp.send` 之前一直用连接的 8 秒超时，`eval(expr, timeoutMs)` 的 `timeoutMs` 没生效 → 生图/长回答 8 秒就被判「CDP 调用超时」。现在按传入超时等；且「结束」要同时满足「文本稳定 500ms」**和**「豆包不在生成」（`chat_input_send_button` 的 `aria-disabled` 不再是 `true`）——豆包出图会先吐一句停几秒再续，只看文本稳定会早退。实测出图 10.9–13.4 秒 `completed`。
 - **0.1.32**：修 iframe 里的顶层跳转——父插件页「子代理 →」会用绝对 hash + `target="_top"` 切到顶层（原来相对 `#` 只改了 iframe 自己的 URL，看着像点了没反应）；本页「← 回到对话」「打开模型服务 →」按 `document.referrer` 认外壳（`/new#...` 还是 `/#...`），在 `/new` 里不再被甩回旧版控制台。只读本页 referrer，不碰宿主 DOM/全局变量。
+- **0.1.31**：和「自我迭代」（selfcare/loop）、「自我唤醒」（selfcare/wake）联动 —— `subagent_run` 加 `loop`（跑完自动 `loop_round` 记一轮）与 `wake`（跑完 POST `/plugins/selfcare/wake/fire` 叫醒 WL）；设置加 `wakeOnDone` / `wakeProfile`；两处失败都只记事件不影响运行；先记 loop 再 fire。新增 `lib/linkage.mjs`、`selftest.mjs` 加 12 项（共 35 项）。
 - **0.1.30**：补刀 —— 运行中的卡片用时（`Date.now() - started`）原来算进了渲染签名，每轮都变导致那张卡仍被重建。现在改成 `data-since` 占位 span，由 1 秒 `tickElapsed()` 原地改文本；卡片签名不含实时用时。
 - **0.1.29**：修页面抖动 —— 1.8 秒轮询的 `paint()` 原来无条件重写 `#stats` / `#cards` / `#db-stats` 的 `innerHTML`，数据没变也重建全部节点。现在三处都先比渲染签名，没变就一个 DOM 都不碰；卡片区真变了才更新，并复用没变的卡片节点。`selftest.mjs` 加了 2 条回归（内联脚本语法 + 无变化不重写 DOM），共 23 项。
 - **0.1.28**：撤回 0.1.26 那种「往 WL 宿主 `core/ui/` 注入面板脚本」的做法（改宿主 = 审核不过，也不该依赖控制台内部 DOM）。现在只用插件 API 允许的入口：侧栏「子代理」（`navigation: true`）、本页深链 `?run=<id>`、以及主对话气泡里的 Markdown 链接。
 - **0.1.27**：豆包生图后，子代理会把图床图片下载到 `data/images/` 并在结果末尾附 `[[img:<本地路径>]]`，这样 WL 聊天里能直接显示这张图（豆包本身只给资源 ID / 图床 URL，不给本地文件）。实现要点：发之前先记下页面上已有的 https 图 URL 集合，回复结束后再等新图挂上（豆包「文字先出、图后到」，实测差约 1 秒，最多等 6 秒）。
+- **0.1.33**：豆包出的图 **自动进 WL 图库**，QQ（私聊/群聊）就能发了。走的是对方插件**公开**的服务，不改宿主、不改 qq/gallery 源码：
+  - 子插件 manifest 加 `optionalDepends: [gallery, qq]`，用 `ctx.optional('gallery')` / `ctx.optional('qq')` 接。**没装图库或 QQ 时照常跑**，只是没有这个能力；`/state` 的 `imageOut.gallery` / `imageOut.qq` / `imageOut.groupTool` 能看到当前有没有接上。
+  - **入库对谁都做**（网页 / QQ 私聊 / QQ 群聊）：图下载到 `data/images/` 后调 `gallery.ingest({base64,name,description,tags:['子代理','豆包'],purposes:['image'],source:'subagent'})` 拿图库 id（= 图片字节 sha256）。`subagent_run` / `subagent_status` 的结果多了 `galleryIds`。**网页端照旧显示图**（`[[img:本地路径]]` 没动）。
+  - **QQ 私聊直接发**：再接 `qq.sendMedia({sessionId,userId,actionId,parts})`（uid 从工具会话 `peer=direct:<QQ号>` 取，`actionId = subagent:<runId>:<i>` 稳定防重）。**只有回执 `status=sent && confirmed` 才算发出**，这时才把文本里的 `[[img:本地路径]]` 去掉（免得主对话再把标记当文字贴一遍）；没发成功会写清原因并保留本地图标记。
+  - **QQ 群聊不擅自发**（群内发图是公开动作，群聊插件的约定是图片必须显式调工具）：群聊里豆包图**只入库**，结果里给 `sendHint`：群号 + 图库 id + 该调 `group_chat_image`（群聊管家）/ `qq_group_image`（QQ 群聊）怎么写；用户明确要发时主模型再调工具。
+  - **网页 / 私聊入图库后也给一句 `sendHint`**，教主模型用 `qq_send_gallery`（先 `qq_list_recipients` 确认收件人、`parts` 里放 `{"type":"image","id":"<图库 id>"}`，可配一条文字）。
+  - 失败一律**不连带**子代理运行：图库没装 / 入库抛错 / QQ 没开放接口 / 发送被拒，都只在结果和 `qqImage` 里写明原因；QQ 调用抛异常按「结果不确定」处理（提示先用 `qq_gallery_delivery` 查回执、禁止换 actionId 重发）。新增 `lib/qqimage.mjs`（纯函数、可注入、可离线测）+ `selftest.mjs` 加 23 项（共 **58 项通过**）。
 - 豆包签到走页面同源接口：`POST /alice/ug/campaign/landing/checkin`（scene=default），返回 `checked_in / continuous_days / reward_amount`；额度记录读 `/alice/ug/campaign/quotas/records/`。都在页面里 fetch（cookie 由豆包自己带，不外传）。面板有豆包卡片：状态、启动、一键签到、自动签到（可选）。
 
 ## 运行记录与过程轨迹
@@ -150,7 +184,7 @@ hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组�
 node sub/subagent/test/selftest.mjs
 ```
 
-不联网、不碰宿主、不调真实模型；覆盖配置归一化与校验、模型循环（成功/步数上限/未知工具/重复调用中止/取消/超时/截断）、运行记录落盘与清理与中断标记。当前 **21 项通过，0 项失败**。
+不联网、不碰宿主、不调真实模型；覆盖配置归一化与校验、模型循环（成功/步数上限/未知工具/重复调用中止/取消/超时/截断）、运行记录落盘与清理与中断标记。当前 **58 项通过，0 项失败**（含豆包图 → 图库 → QQ 的 23 项离线用例）。
 
 ## 隐私
 

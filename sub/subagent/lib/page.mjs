@@ -155,6 +155,13 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
     <textarea id="s-prompt" style="min-height:120px"></textarea>
     <details style="margin-top:6px"><summary>看内置默认提示词</summary><pre class="doc">${defPrompt}</pre></details>
   </fieldset>
+  <fieldset><legend>跑完联动（可选）</legend>
+    <p class="tip">和社区插件「自我迭代」（selfcare/loop）、「自我唤醒」（selfcare/wake）拼起来用：<code>subagent_run</code> 传 <code>loop</code> / <code>wake</code> 就会自动记账、叫醒。下面只在「异步运行（wait:false）」结束时生效；没装那两个插件不影响子代理本身。</p>
+    <div class="row">
+      <div><label class="f"><input type="checkbox" id="s-wake-on-done"> 异步运行跑完自动叫醒 WL（自我唤醒 fire）</label></div>
+      <div><label class="f" for="s-wake-profile">自我唤醒分页 id（空 = 第一个分页）</label><input id="s-wake-profile" type="text" placeholder="main"></div>
+    </div>
+  </fieldset>
   <fieldset><legend>豆包桌面端</legend>
     <div class="row">
       <div><label class="f" for="s-db-exe">豆包可执行文件</label><input id="s-db-exe" type="text" placeholder="G:\\Doubao\\app\\Doubao.exe"></div>
@@ -183,7 +190,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <li>「异步开个子代理去审这个文件，跑完我再问你」</li>
     </ul>
     <p>也可以直接提工具名：<code>subagent_run</code>（派活）、<code>subagent_status</code>（看状态/结果）、<code>subagent_list</code>（列最近）、<code>subagent_stop</code>（停）、<code>subagent_delete</code>（删记录）。</p>
-    <p><b>参数</b>：<code>task</code>（必填）、<code>label</code>、<code>model</code>、<code>max_steps</code>、<code>mode</code>（<code>read-only</code> 默认 / <code>workspace-write</code>）、<code>tools</code>（覆盖本次工具集）、<code>wait</code>（<code>false</code> 立刻返回 id）。</p>
+    <p><b>参数</b>：<code>task</code>（必填）、<code>label</code>、<code>model</code>、<code>max_steps</code>、<code>mode</code>（<code>read-only</code> 默认 / <code>workspace-write</code>）、<code>tools</code>（覆盖本次工具集）、<code>wait</code>（<code>false</code> 立刻返回 id）、<code>loop</code>（自我迭代 loop id，跑完自动记一轮）、<code>wake</code>（跑完叫醒 WL，true/false 或分页 id）。</p>
   </fieldset>
   <fieldset><legend>权限</legend>
     <ul>
@@ -199,6 +206,14 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <li>默认用设置里的默认模型（留空自动挑一个可用的）；<code>model</code> 参数可临时换；<b>调用失败时按 <code>fallbackModels</code> 实时换下一个模型</b>（比如某个反代挂了）。</li>
       <li>每次运行记录模型、步数、token（prompt / completion / cached），运行页与 <code>subagent_status</code> 里都能看。</li>
       <li>选 <code>doubao</code> 时走豆包桌面端：<b>不需要 WL 模型</b>，也不消耗反代积分。</li>
+    </ul>
+  </fieldset>
+  <fieldset><legend>和自我迭代 / 自我唤醒拼起来</legend>
+    <ul>
+      <li><b>自我迭代（selfcare/loop）</b>：它每 10 分钟往主会话推一轮「下一轮」。主会话可以 <code>subagent_run({task, loop:"&lt;loopId&gt;", wait:false})</code> 把活派给子代理；这次跑完（不管成功/失败/超步数/取消/超时）会自动调 <code>loop_round</code> 记一轮：<code>by=子代理</code>（或 <code>子代理·模型</code>）、<code>did=标题+状态</code>、<code>result=最终文本摘要</code>。用了 <code>loop</code> 参数，<b>主会话就别再自己调 loop_round</b>（会记两轮）。还没配好 <code>loop</code> 时不用管它；loop 插件没装/调不通也不影响子代理运行，结果里会写「未能记到自我迭代：…」。</li>
+      <li><b>自我唤醒（selfcare/wake）</b>：异步跑完（<code>wait:false</code>）会 <code>POST /plugins/selfcare/wake/fire</code>，让主会话醒来读结果：<code>{profile: 设置里的 wakeProfile 或空, source:"subagent", id:"&lt;runId&gt;", force:false}</code>。同步（<code>wait:true</code>）默认不叫醒（调用方本来就在等），除非显式 <code>wake:true</code>。顺序是先记 <code>loop_round</code> 再 fire，被叫醒的会话看到的是记好的账。</li>
+      <li><b>边界档 careful 那档不派无头 agent</b>——我们也不派；这两处联动都不改 selfcare 的代码，只用它的公开工具和 <code>/plugins/selfcare/wake/fire</code> 接口。</li>
+      <li>没装 / 没启用 / fire 返回非 2xx / 登录失败 / 分页不存在：只在这次运行的事件轨迹里记一条 <code>wake</code>（成没成、原因），结果里带一句「已叫醒 WL」或「未能叫醒：…」，<b>不影响子代理本身</b>。</li>
     </ul>
   </fieldset>
   <fieldset><legend>已知限制</legend>
@@ -595,6 +610,8 @@ function fillSettings() {
   $("s-mode").value = c.defaultMode; $("s-conc").value = c.maxConcurrent; $("s-runs").value = c.maxRuns;
   $("s-roots").value = (c.allowedRoots || []).join("\\n");
   $("s-prompt").value = c.systemPrompt || "";
+  $("s-wake-on-done").checked = c.wakeOnDone === true;
+  $("s-wake-profile").value = c.wakeProfile || "";
   document.querySelectorAll("[data-tool]").forEach((el) => { el.checked = (c.allowedTools || []).includes(el.value); });
   const d = c.doubao || {};
   $("s-db-exe").value = d.exePath || ""; $("s-db-port").value = d.port || 9223;
@@ -613,6 +630,7 @@ $("s-save").onclick = async () => {
     defaultMode: $("s-mode").value, allowedRoots: $("s-roots").value.split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean),
     maxConcurrent: Number($("s-conc").value), maxRuns: Number($("s-runs").value),
     allowedTools: tools, systemPrompt: $("s-prompt").value,
+    wakeOnDone: $("s-wake-on-done").checked, wakeProfile: $("s-wake-profile").value,
     doubao: { exePath: $("s-db-exe").value, port: Number($("s-db-port").value), autoStart: $("s-db-auto").checked, autoCheckin: $("s-db-checkin").checked, checkinTime: $("s-db-time").value },
   };
   $("s-save").disabled = true;
@@ -625,7 +643,7 @@ $("s-save").onclick = async () => {
 };
 $("s-reset").onclick = async () => {
   if (!confirm("恢复默认设置（模型、步数、工具集、豆包路径都会回到默认）？")) return;
-  try { const j = await post("/settings", { maxSteps: 12, timeoutSec: 300, maxOutputBytes: 16000, defaultMode: "read-only", maxConcurrent: 2, maxRuns: 50, allowedTools: ["hands_list","hands_read","hands_write","hands_run","hands_node"], allowedRoots: [], fallbackModels: [], systemPrompt: "", doubao: { exePath: "G:\\\\Doubao\\\\app\\\\Doubao.exe", port: 9223, autoStart: true, autoCheckin: false, checkinTime: "08:00" } });
+  try { const j = await post("/settings", { maxSteps: 12, timeoutSec: 300, maxOutputBytes: 16000, defaultMode: "read-only", maxConcurrent: 2, maxRuns: 50, allowedTools: ["hands_list","hands_read","hands_write","hands_run","hands_node"], allowedRoots: [], fallbackModels: [], systemPrompt: "", wakeOnDone: false, wakeProfile: "", doubao: { exePath: "G:\\\\Doubao\\\\app\\\\Doubao.exe", port: 9223, autoStart: true, autoCheckin: false, checkinTime: "08:00" } });
     $("s-msg").textContent = j.ok ? "已恢复默认（默认模型保留）" : ("失败：" + ((j.errors || []).join("；") || j.error || ""));
     await load(); fillSettings();
   } catch (e) { $("s-msg").textContent = "失败：" + e.message; }

@@ -36,6 +36,10 @@ export const DEFAULTS = {
   maxRuns: 50,
   allowedTools: [...HANDS_TOOLS],
   systemPrompt: "",
+  /** 异步运行结束时叫醒 WL（selfcare/wake）。默认关：要显式开或在 subagent_run 里传 wake。 */
+  wakeOnDone: false,
+  /** 叫醒用哪个分页（selfcare/wake 的 profile id）；空 = 第一个分页。 */
+  wakeProfile: "",
   doubao: {
     exePath: DOUBAO_DEFAULT_EXE,
     port: DOUBAO_DEFAULT_PORT,
@@ -73,6 +77,8 @@ export function normalizeConfig(raw) {
     // 显式给了空数组 = 一个工具都不给（只读问答档）；没给这个字段 = 默认全给
     allowedTools: Array.isArray(r.allowedTools) ? tools : [...HANDS_TOOLS],
     systemPrompt: typeof r.systemPrompt === "string" ? r.systemPrompt : "",
+    wakeOnDone: r.wakeOnDone === true,
+    wakeProfile: str(r.wakeProfile).slice(0, 64),
     doubao: {
       exePath: str(d.exePath) || DOUBAO_DEFAULT_EXE,
       port: intIn(d.port, 1024, 65535, DOUBAO_DEFAULT_PORT),
@@ -137,6 +143,8 @@ export function validateConfigInput(input, current) {
     out.allowedTools = [...new Set(raw.map(str).filter((t) => HANDS_TOOLS.includes(t)))];
   }
   if ("systemPrompt" in src) out.systemPrompt = typeof src.systemPrompt === "string" ? src.systemPrompt : "";
+  if ("wakeOnDone" in src) out.wakeOnDone = src.wakeOnDone === true;
+  if ("wakeProfile" in src) out.wakeProfile = str(src.wakeProfile).slice(0, 64);
 
   if (src.doubao && typeof src.doubao === "object") {
     const d = src.doubao;
