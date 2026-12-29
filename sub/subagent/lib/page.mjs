@@ -74,9 +74,12 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
   <button class="tab active" data-pg="run">运行</button>
   <button class="tab" data-pg="set">设置</button>
   <button class="tab" data-pg="doc">接入说明</button>
+  <span style="flex:1 1 auto"></span>
+  <button type="button" class="tab" id="back-chat" data-goto-chat="1" title="回到 WL 的「对话」页（与鲸鲸聊天）">← 回到对话</button>
 </div>
 
 <section class="pg" id="pg-run">
+  <div id="deep-banner" class="tip" hidden style="margin-bottom:10px"></div>
   <fieldset><legend>状态</legend>
     <div id="stats" class="stats"></div>
     <div id="banner" class="tip" style="margin-top:8px"></div>
@@ -328,6 +331,15 @@ async function load() {
     if (!$("q-steps").value) $("q-steps").value = STATE.config.maxSteps;
   }
   showModelNote();
+  if (DEEP_RUN && !DEEP_DONE && STATE && STATE.runs && STATE.runs.some((r) => r.id === DEEP_RUN)) {
+    DEEP_DONE = true;
+    showDeepBanner();
+    selectCard(DEEP_RUN);
+    const card = $("cards").querySelector('[data-card="' + DEEP_RUN + '"]');
+    if (card && card.scrollIntoView) card.scrollIntoView({ block: "center" });
+  } else if (DEEP_RUN && !DEEP_DONE) {
+    showDeepBanner();
+  }
 }
 function showModelNote() {
   const el = $("q-model-note");
@@ -379,6 +391,31 @@ document.addEventListener("click", (ev) => {
   } catch { /* 跨域拿不到 top 就退回本页跳 */ }
   location.href = "/#models";
 });
+// 「← 回到对话」：iframe 里切顶层控制台的 chat 页；单独打开时跳回控制台对话页
+document.addEventListener("click", (ev) => {
+  const b = ev.target && ev.target.closest ? ev.target.closest("[data-goto-chat]") : null;
+  if (!b) return;
+  ev.preventDefault();
+  try {
+    if (window.top && window.top !== window && window.top.location && window.top.location.origin === location.origin) {
+      window.top.location.hash = "chat";
+      return;
+    }
+  } catch { /* 同上 */ }
+  location.href = "/#chat";
+});
+// 深链：/plugins/buddy-credits/subagent/?run=<id> —— 主对话气泡里「查看子代理过程 →」点进来就是这里
+let DEEP_RUN = "";
+try { DEEP_RUN = (new URLSearchParams(location.search).get("run") || "").trim(); } catch { DEEP_RUN = ""; }
+if (DEEP_RUN && !/^sa-\\d{8}-\\d{6}-[a-z0-9]{2,8}$/.test(DEEP_RUN)) DEEP_RUN = "";
+let DEEP_DONE = false;
+function showDeepBanner() {
+  const el = $("deep-banner");
+  if (!el) return;
+  if (!DEEP_RUN) { el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML = '正在看 <b>' + esc(DEEP_RUN) + '</b> 的过程（从对话点过来的）。<button type=\"button\" class=\"linkbtn\" data-goto-chat=\"1\">← 回到对话</button>';
+}
 $("q-go").onclick = async () => {
   const task = $("q-task").value.trim();
   if (!task) { $("q-msg").textContent = "先写任务说明"; return; }

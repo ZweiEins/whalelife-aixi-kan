@@ -18,6 +18,9 @@ const RUNS_DIR = join(DATA, "runs");
 const CHECKIN_FILE = join(DATA, "checkin.json");
 const DOUBAO_MODEL_ID = "doubao";
 const CONFIG_FILE = "config.json";
+/** 子代理页深链：?run=<id> 打开时自动展开那次运行的过程。 */
+const RUN_PAGE = "/plugins/buddy-credits/subagent/";
+const runLink = (id: string) => RUN_PAGE + "?run=" + encodeURIComponent(id);
 
 type Run = {
   id: string;
@@ -304,6 +307,8 @@ export async function apply(ctx: Context) {
         model: run.model,
         backend: run.backend,
         note: "异步运行中。结果不会自动发回对话，用 subagent_status（id 或不带 id）或 subagent_list 查。",
+        link: runLink(run.id),
+        hint: "要看到这次的过程，把这一行原样发给用户：[查看子代理过程 →](" + runLink(run.id) + ")",
       };
     }
     // 同步等结果：跟 run 对象绑定，结束后 resolve
@@ -323,13 +328,16 @@ export async function apply(ctx: Context) {
       text: latest.text,
       error: latest.error,
       durationMs: latest.durationMs,
+      // 给主对话一个可点的入口：把「查看过程 →」原样贴给用户即可（WL 聊天气泡支持 Markdown 链接）。
+      link: runLink(latest.id),
+      hint: "要看到这次的过程，把这一行原样发给用户：[查看子代理过程 →](" + runLink(latest.id) + ")",
     };
   };
 
   // ── 注册工具 ────────────────────────────────────────
   ctx.tools.register({
     name: "subagent_run",
-    description: "派一个子代理：在独立上下文里用指定模型跑一件事，把最终结果交回来。适合机械活（大范围搜索、读一堆文件、整理归类、代码审查）、需要干净上下文的长调查；简单问答、要你亲自和用户来回确认的事别派。可以一次同时开多个（每个都会返回独立 id），也可以用 wait:false 异步开来后各干各的。默认只读；改文件要显式 mode=\"workspace-write\"。工具（读/写/命令）经「手」插件执行，不传则用设置里的工具清单/tools 参数覆盖。模型来自 WL「模型服务」里已启用的可调用对话模型（没有就去模型服务加一个，或 model=\"doubao\" 走豆包桌面端）。",
+    description: "派一个子代理：在独立上下文里用指定模型跑一件事，把最终结果交回来。适合机械活（大范围搜索、读一堆文件、整理归类、代码审查）、需要干净上下文的长调查；简单问答、要你亲自和用户来回确认的事别派。可以一次同时开多个（每个都会返回独立 id），也可以用 wait:false 异步开来后各干各的。默认只读；改文件要显式 mode=\"workspace-write\"。工具（读/写/命令）经「手」插件执行，不传则用设置里的工具清单/tools 参数覆盖。模型来自 WL「模型服务」里已启用的可调用对话模型（没有就去模型服务加一个，或 model=\"doubao\" 走豆包桌面端）。返回值里带 link 和 hint：把 hint 那一行（形如 [查看子代理过程 →](/plugins/buddy-credits/subagent/?run=...）原样发给用户，WL 聊天气泡会把它渲染成可点链接，用户点开就能看到这次的过程（页面右上角有「← 回到对话」）。",
     schema: {
       type: "object",
       properties: {
@@ -362,7 +370,7 @@ export async function apply(ctx: Context) {
 
   ctx.tools.register({
     name: "subagent_status",
-    description: "查子代理的运行状态与结果。带 id 看某一次的进度/结果（还有最近的过程事件）；不带 id 看全部（运行中/排队在前，其余按时间倒序）和今天的花费汇总。",
+    description: "查子代理的运行状态与结果。带 id 看某一次的进度/结果（还有最近的过程事件，并返回 link 可供用户点开看过程）；不带 id 看全部（运行中/排队在前，其余按时间倒序）和今天的花费汇总。",
     schema: {
       type: "object",
       properties: { id: { type: "string", description: "运行 ID（subagent_run 返回的），省略列全部" } },
@@ -378,7 +386,7 @@ export async function apply(ctx: Context) {
           const rec = liveSlot ? { ...liveSlot.run } : (await store.list()).find((r: Run) => r.id === id);
           if (!rec) return JSON.stringify({ ok: false, error: "没有这个运行：" + id });
           const ev = await store.readEvents(id, { offset: 0, limit: 60 });
-          return JSON.stringify({ ok: true, run: rec, events: ev.events.slice(-40), eventsTotal: ev.total });
+          return JSON.stringify({ ok: true, run: rec, events: ev.events.slice(-40), eventsTotal: ev.total, link: runLink(id) });
         }
         const rows = await listAll();
         return JSON.stringify({

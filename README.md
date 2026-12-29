@@ -145,6 +145,12 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.24
+
+- **子代理页支持深链**：`/plugins/buddy-credits/subagent/?run=<id>` 打开时自动展开那次运行的过程（顶部提示条），不带参数行为不变。
+- **`subagent_run` / `subagent_status` 返回值新增 `link` 与 `hint`**（一行 Markdown 链接 `[查看子代理过程 →](...)`），工具说明里让主对话把它贴给用户；WL 聊天气泡会把 Markdown 链接渲染成可点链接，点开就看过程。
+- **子代理页右上角新增「← 回到对话」**：iframe 里切顶层控制台到「对话」页；独立打开时跳回控制台对话页。
+
 ### 0.1.23
 
 - **修「看过程」展开后自己缩回去**：`paint()` 每 1.8 秒调 `renderCards()`，里面 `$("cards").innerHTML = ...` 把整块卡片重画，挂在卡片里的过程框（`#card-proc`）跟着被销毁 → 展开不到 2 秒就没了。现在过程框是常驻节点：`renderCards()` 重绘后按 `SELECTED` 挂回那张卡（已在卡里就不动），只有选中的卡不在当前筛选里时才隐藏。
