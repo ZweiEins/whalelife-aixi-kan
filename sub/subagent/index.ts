@@ -304,9 +304,8 @@ export async function apply(ctx: Context) {
               await pushEvent(run.id, { at: Date.now(), type: "tool", name: ev.name, ok: ev.ok === true, ms: 0, args: String(files.length) + " 张图", result: ev.result, step: 1 });
             }
             if (pub.gallery?.ids?.length) {
+              // 图库 id 记进 run（结果/事件里都有）；正文里不重复贴一遍，提示里已经带了 id。
               run.galleryIds = pub.gallery.ids;
-              // 网页端靠这条 [[img:本地路径]] 显示图；QQ 私聊发成功后下面会把它去掉。
-              finalText = finalText + "\n\n" + "（图已入图库，id：" + pub.gallery.ids.join("、") + "）";
             }
             if (pub.qq) {
               run.qqImage = pub.qq;
