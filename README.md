@@ -145,6 +145,11 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.30
+
+- **再修页面抖动（运行中的卡片）**：0.1.29 的签名里 `cardHtml()` 对「运行中」的卡用了 `Date.now() - started` 算用时，每次 1.8 秒轮询这个值都变 → 该卡签名每次不同 → 整张卡仍被重建（页面照样抖，只是范围缩到运行中的那张）。现在运行中/排队的用时改成占位 `<span class="el" data-since=...>`，**不进签名**；用时文字由 1 秒定时器 `tickElapsed()` 原地改 `textContent`（不重建节点）。实测：运行中的卡在 4~5 次轮询里是**同一个 DOM 节点**（`same:true`），用时文本 `3.3s → 11.0s` 原地增长，卡片节点没被替换。
+- 静态（没有运行中的卡）时已完全不重绘：`#cards` 的 MutationObserver 在 6.5 秒内记录 **0 次变更**，`#stats`/`#db-stats` 节点保持同一批。
+
 ### 0.1.29
 
 - **修子代理页「页面上下乱抖」**：`load()` 每 1.8 秒 `paint()` → `renderStats()` / `renderCards()` 无条件重写 `#stats`、`#cards`、`#db-stats` 的 `innerHTML`，数据一个字没变也把节点全拆了重建 → 布局反复重算，页面抖、滚动/悬停/选中也跟着乱。现在 `renderStats()`（含 `#banner`/`#db-stats`/`#db-tip`/`#db-msg`）、`renderCards()`、`showModelNote()` 都先算渲染签名，跟上次一样就直接 `return` 一个 DOM 都不碰；卡片区真变了才动，而且复用没变的卡片节点（只换变了的那张），`#card-proc` 常驻节点照旧挂回选中的卡。实测：6.5 秒内（3~4 次轮询）卡片/状态节点全部没被替换，`#cards` 的 MutationObserver 记录 **0 次变更**。

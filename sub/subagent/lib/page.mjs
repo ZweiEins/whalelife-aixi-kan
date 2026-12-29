@@ -282,7 +282,13 @@ function renderStats() {
 
 function cardHtml(r) {
   const t = r.label || (r.task || "").slice(0, 40);
-  const dur = r.durationMs != null ? fmtMs(r.durationMs) : (r.started ? fmtMs(Date.now() - r.started) : "—");
+  // 跑着的卡片：用时是「此刻 - 开始」，每 1.8 秒轮询都会变 —— 不能进 html（否则签名每次不同，
+  // 卡片整张重建 = 页面还在抖）。这里只放一个占位 span，文本由 1 秒定时器原地改。
+  const live = r.durationMs == null && r.started && (r.status === "running" || r.status === "queued");
+  const dur = r.durationMs != null ? fmtMs(r.durationMs) : (live ? "" : (r.started ? fmtMs(Date.now() - r.started) : "—"));
+  const durHtml = live
+    ? '<span class="el" data-since="' + esc(String(r.started)) + '">…</span>'
+    : esc(dur);
   const prog = r.status === "running" ? ("第 " + (r.steps || 0) + "/" + (r.maxSteps || 0) + " 步") : ("步 " + (r.steps || 0));
   const tok = r.usage ? (fmtK(r.usage.total || 0) + " tok") : "";
   const acts = [];
@@ -293,7 +299,7 @@ function cardHtml(r) {
   }
   return '<div class="card' + (SELECTED === r.id ? " on" : "") + '" data-card="' + esc(r.id) + '">'
     + '<div class="t"><span class="badge st-' + esc(r.status) + '">' + esc(ST[r.status] || r.status) + '</span>' + esc(t) + '</div>'
-    + '<div class="m">' + esc(r.model || "") + ' · ' + esc(prog) + ' · ' + esc(dur) + (tok ? " · " + esc(tok) : "") + (r.mode === "workspace-write" ? " · 可写" : " · 只读") + '</div>'
+    + '<div class="m">' + esc(r.model || "") + ' · ' + esc(prog) + ' · ' + durHtml + (tok ? " · " + esc(tok) : "") + (r.mode === "workspace-write" ? " · 可写" : " · 只读") + '</div>'
     + '<div class="acts">' + acts.join("") + '</div></div>';
 }
 // 1.8 秒轮询每次都会 paint()。原来 renderCards() 无条件重写 cards.innerHTML，
@@ -356,7 +362,15 @@ function renderCards() {
     else { procBox.hidden = true; }
   }
 }
-function paint(j) { STATE = j; renderStats(); renderCards(); }
+// 跑着的卡片用时：每 1 秒原地改文本节点（不重建卡片、不动签名）
+function tickElapsed() {
+  document.querySelectorAll("#cards [data-since]").forEach((el) => {
+    const started = Number(el.getAttribute("data-since")) || 0;
+    const text = started ? fmtMs(Date.now() - started) : "—";
+    if (el.textContent !== text) el.textContent = text;
+  });
+}
+function paint(j) { STATE = j; renderStats(); renderCards(); tickElapsed(); }
 
 // 用户有没有手动改过「试一句」的模型/模式/步数；改过就不再被 1.8 秒轮询拨回默认
 let RUN_FORM_TOUCHED = false;
@@ -608,6 +622,8 @@ $("s-reset").onclick = async () => {
 
 load().then(() => { fillSettings(); });
 TIMER = setInterval(() => { load(); }, 1800);
+// 跑着的卡片用时：每 1 秒原地改一次文本（只改 textContent，不重建卡片、不动签名）
+setInterval(tickElapsed, 1000);
 </script>
 </body></html>`;
 }

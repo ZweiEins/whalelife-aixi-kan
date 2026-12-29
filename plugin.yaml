@@ -1,7 +1,7 @@
 id: buddy-credits
 name: WorkBuddy
 description: 查看 WorkBuddy 国内版/国际版、千问办公、Qoder、MiniMax 的积分余额、积分包到期、消耗走势与按模型明细、反代状态、模型清单与每日签到（可定时），也能起停 WorkBuddy 与 MiniMax 反代；带子插件「子代理」（独立上下文工具循环）
-version: 0.1.29
+version: 0.1.30
 apiVersion: "1.0.0"
 depends: [web, tools]
 sub: [subagent]
