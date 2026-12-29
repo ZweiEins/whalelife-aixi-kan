@@ -237,6 +237,7 @@ document.querySelectorAll(".tab").forEach((b) => { b.onclick = () => {
   document.querySelectorAll(".pg").forEach((s) => { s.hidden = s.id !== "pg-" + b.dataset.pg; });
 }; });
 
+let STATS_SIG = "";
 function renderStats() {
   if (!STATE) return;
   const t = STATE.today || {};
@@ -250,24 +251,33 @@ function renderStats() {
     ["默认模型", STATE.config.defaultModel || "未设"],
     ["豆包", db.ok ? "可用" : (db.cdp ? "草稿页缺" : "没开")],
   ];
-  $("stats").innerHTML = rows.map(([k, v]) => '<div class="stat"><b>' + esc(String(v)) + '</b><span>' + esc(k) + '</span></div>').join("");
+  const statsHtml = rows.map(([k, v]) => '<div class="stat"><b>' + esc(String(v)) + '</b><span>' + esc(k) + '</span></div>').join("");
   const notes = [];
   if (!STATE.hands || !STATE.hands.installed) notes.push("「手」（hands）插件没装/没启用：子代理没法读写文件或跑命令。");
   if (!STATE.config.defaultModel) notes.push("还没设默认模型：自动挑一个可用的反代模型；一个都没有就去 WL「模型服务」加一个能用的对话模型。");
   if (!(STATE.models || []).length) notes.push("WL 的模型服务里还没有可调用的对话模型（chat 且 openai-compatible）：去「模型服务」加一个 provider + 对话模型（或调 /api/model-config），加好回来刷新。");
-  $("banner").textContent = notes.join(" ");
-  $("banner").style.color = notes.length ? "var(--warn)" : "";
-  $("db-stats").innerHTML = [
+  const bannerText = notes.join(" ");
+  const dbStatsHtml = [
     ["端口", db.port || 9223],
     ["9223", db.cdp ? "通" : "不通"],
     ["对话页", db.chatPage ? "有" : "无"],
     ["可执行", db.exeExists ? "有" : "缺"],
   ].map(([k, v]) => '<div class="stat"><b>' + esc(String(v)) + '</b><span>' + esc(k) + '</span></div>').join("");
-  $("db-tip").textContent = db.ok
+  const dbTip = db.ok
     ? "豆包在后台跑着（调试端口通、对话页在），可以直接选 doubao 试试。"
     : (db.cdp ? "端口通但没对话页：等豆包加载，或点「启动豆包（后台）」。" : "豆包没开或没带调试端口：点「启动豆包（后台）」会带 --remote-debugging-port=" + (db.port || 9223) + " 最小化拉起；如果豆包已经在运行但没带端口，请先退出它。");
   const ci = STATE.checkin;
-  $("db-msg").textContent = ci ? ("上次签到：" + (ci.day || "") + " · " + (ci.checked_in ? "已签（+ " + (ci.reward_amount || 0) + " 额度，连 " + (ci.continuous_days || 0) + " 天）" : (ci.ok ? "未签" : ("失败 " + (ci.error || "")))) + " · 累计 " + (ci.total_points || 0)) : "还没签到记录。";
+  const dbMsg = ci ? ("上次签到：" + (ci.day || "") + " · " + (ci.checked_in ? "已签（+ " + (ci.reward_amount || 0) + " 额度，连 " + (ci.continuous_days || 0) + " 天）" : (ci.ok ? "未签" : ("失败 " + (ci.error || "")))) + " · 累计 " + (ci.total_points || 0)) : "还没签到记录。";
+  // 1.8 秒轮询每次都会调这里；内容没变就一个 DOM 都别碰（重写 innerHTML 会把节点全拆了重建，页面会抖）
+  const sig = [statsHtml, bannerText, notes.length ? "1" : "0", dbStatsHtml, dbTip, dbMsg].join("\u0001");
+  if (sig === STATS_SIG) return;
+  STATS_SIG = sig;
+  $("stats").innerHTML = statsHtml;
+  $("banner").textContent = bannerText;
+  $("banner").style.color = notes.length ? "var(--warn)" : "";
+  $("db-stats").innerHTML = dbStatsHtml;
+  $("db-tip").textContent = dbTip;
+  $("db-msg").textContent = dbMsg;
 }
 
 function cardHtml(r) {
@@ -286,6 +296,16 @@ function cardHtml(r) {
     + '<div class="m">' + esc(r.model || "") + ' · ' + esc(prog) + ' · ' + esc(dur) + (tok ? " · " + esc(tok) : "") + (r.mode === "workspace-write" ? " · 可写" : " · 只读") + '</div>'
     + '<div class="acts">' + acts.join("") + '</div></div>';
 }
+// 1.8 秒轮询每次都会 paint()。原来 renderCards() 无条件重写 cards.innerHTML，
+// 数据一个字没变也把全部卡片节点拆了重建 —— 布局反复重算，页面就抖，滚动/悬停/选中的卡也跟着乱。
+// 现在：先把「这次要画什么」拼成签名，跟上次一样就直接 return，一个 DOM 都不碰；
+// 只有真的变了才动，而且尽量复用没变的卡片节点（只换变了的那张）。
+let CARDS_SIG = "";
+const CARD_SIGS = new Map();   // 单张卡：id -> 渲染签名
+function cardSigOf(r, html) {
+  return [r.id, r.status, r.steps || 0, r.maxSteps || 0, (r.usage && r.usage.total) || 0,
+    r.started || 0, r.durationMs == null ? "" : r.durationMs, r.label || "", r.model || "", r.mode || "", html].join("\u0002");
+}
 function renderCards() {
   const runs = (STATE && STATE.runs) || [];
   const done = runs.filter((r) => r.status === "completed");
@@ -294,26 +314,46 @@ function renderCards() {
   if (FILTER === "running") list = runs.filter((r) => r.status === "running" || r.status === "queued");
   if (FILTER === "done") list = done;
   if (FILTER === "failed") list = failed;
-  // 重绘前先把过程框摘下来（否则它会跟着旧卡片的 innerHTML 一起被销毁，scrollTop 被浏览器清零 = 滚轮回到最顶）
-  let keepTop = 0, keepStick = false;
-  if (procBox && procBox.parentNode) {
-    keepTop = procBox.scrollTop;
-    keepStick = procBox.scrollHeight - procBox.scrollTop - procBox.clientHeight < 40;
-    procBox.parentNode.removeChild(procBox);
-  }
-  $("cards").innerHTML = list.map(cardHtml).join("");
-  $("cards-empty").style.display = list.length ? "none" : "";
-  // 轮询 1.8 秒会重绘 cards；过程框是常驻节点，重绘后挂回选中的卡片，展开状态和滚动位置都不丢。
-  if (procBox) {
-    const card = SELECTED ? $("cards").querySelector('[data-card="' + SELECTED + '"]') : null;
-    if (card) {
-      card.appendChild(procBox);
-      procBox.hidden = false;
-      // 还原滚动：原来贴底就继续贴底（新事件时自动跟随），否则回到原来的位置
-      procBox.scrollTop = keepStick ? procBox.scrollHeight : keepTop;
-    } else {
-      procBox.hidden = true;
+
+  const box = $("cards");
+  // 先把要渲染的内容都算出来（不碰 DOM）
+  const want = list.map((r) => ({ id: r.id, html: cardHtml(r) }));
+  want.forEach((w) => { w.sig = cardSigOf(list.find((r) => r.id === w.id), w.html); });
+  const sig = [FILTER, SELECTED || "", want.map((w) => w.id + ":" + w.sig).join("~")].join("\u0003");
+  if (sig === CARDS_SIG) {
+    // 没变：卡片区一个 DOM 都不碰。但过程框可能是刚被 selectCard 新建/还没挂进卡片的，
+    // 这里只做「挂到选中的那张卡」这一件事（不重建任何卡片）。
+    if (procBox) {
+      const card = SELECTED ? box.querySelector('[data-card="' + SELECTED + '"]') : null;
+      if (card) { if (procBox.parentNode !== card) card.appendChild(procBox); procBox.hidden = false; }
+      else if (procBox.parentNode) { procBox.hidden = true; }
     }
+    return;
+  }
+  CARDS_SIG = sig;
+
+  // 真变了：尽量复用节点 —— 内容没变的卡直接把原节点搬过去，只有变了的才新建
+  const old = new Map();
+  [...box.children].forEach((el) => { const id = el.getAttribute && el.getAttribute("data-card"); if (id) old.set(id, el); });
+  if (procBox && procBox.parentNode) procBox.parentNode.removeChild(procBox);   // 过程框是常驻节点，先摘下来免得被一起清掉
+
+  const nodes = want.map((w) => {
+    const prev = old.get(w.id);
+    if (prev && CARD_SIGS.get(w.id) === w.sig) return prev;          // 内容没变 → 复用原节点
+    const tpl = document.createElement("template");
+    tpl.innerHTML = w.html;
+    return tpl.content.firstElementChild;
+  });
+  box.replaceChildren(...nodes);
+  CARD_SIGS.clear();
+  want.forEach((w) => CARD_SIGS.set(w.id, w.sig));
+  $("cards-empty").style.display = list.length ? "none" : "";
+
+  // 过程框挂回选中的卡片；滚动位置不受影响（节点没重建，只是换了父节点）
+  if (procBox) {
+    const card = SELECTED ? box.querySelector('[data-card="' + SELECTED + '"]') : null;
+    if (card) { card.appendChild(procBox); procBox.hidden = false; }
+    else { procBox.hidden = true; }
   }
 }
 function paint(j) { STATE = j; renderStats(); renderCards(); }
@@ -349,6 +389,7 @@ async function load() {
     showDeepBanner();
   }
 }
+let MODEL_NOTE_SIG = "";
 function showModelNote() {
   const el = $("q-model-note");
   if (!el || !STATE) return;
@@ -357,7 +398,10 @@ function showModelNote() {
   const meta = (STATE.models || []).find((m) => m.id === sel);
   const label = sel === "doubao" ? "豆包（桌面端 CDP）" : (meta ? (meta.name + "（" + sel + "）") : sel);
   const isDef = def ? sel === def : false;
-  el.innerHTML = "本次用：<b>" + esc(label) + "</b>" + (isDef ? "（= 设置里的默认模型）" : (def ? "（临时选的；点「确认」可存成默认模型）" : "（还没设默认模型，这是自动挑的）"));
+  const html = "本次用：<b>" + esc(label) + "</b>" + (isDef ? "（= 设置里的默认模型）" : (def ? "（临时选的；点「确认」可存成默认模型）" : "（还没设默认模型，这是自动挑的）"));
+  if (html === MODEL_NOTE_SIG) return;   // 1.8s 轮询别重复写同一个 innerHTML
+  MODEL_NOTE_SIG = html;
+  el.innerHTML = html;
 }
 /** 把当前选的模型存成默认模型（走设置接口，只改 defaultModel，不动其它字段） */
 async function confirmRunModel() {

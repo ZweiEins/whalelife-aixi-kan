@@ -233,6 +233,27 @@ await check("截断按字节、不切坏中文；摘要压空白", () => {
   assert.equal(summarize("a  \n b\tc", 100), "a b c");
 });
 
+// ── 页面抖动回归 ─────────────────────────────────
+const { renderRunnerPage } = await import("../lib/page.mjs");
+const pageHtml = renderRunnerPage({ readme: "" });
+const inlineScript = (pageHtml.match(/<script>([\s\S]*?)<\/script>/) || [])[1] || "";
+
+await check("页面内联脚本：语法能过（new Function 不抛）", () => {
+  assert.ok(inlineScript.length > 2000, "内联脚本太短");
+  assert.doesNotThrow(() => new Function(inlineScript));
+});
+
+await check("页面内联脚本：无变化时不重写 DOM（防 1.8s 轮询重绘抖动）", () => {
+  // renderStats / renderCards / showModelNote 都先算签名，命中就 return，不再写 innerHTML
+  assert.match(inlineScript, /if \(sig === STATS_SIG\) return;/);
+  assert.match(inlineScript, /if \(sig === CARDS_SIG\)/);
+  assert.match(inlineScript, /if \(html === MODEL_NOTE_SIG\) return;/);
+  // 卡片区只在签名变化后才动；并且用 replaceChildren 一次性换、复用没变的节点
+  assert.match(inlineScript, /box\.replaceChildren\(\.\.\.nodes\)/);
+  // 不许再有无条件的整块 innerHTML 重写卡片区
+  assert.ok(!/\$\("cards"\)\.innerHTML\s*=/.test(inlineScript), "renderCards 仍在无条件重写 cards.innerHTML");
+});
+
 await rm(dir, { recursive: true, force: true });
 console.log("");
 console.log(`结果：${pass} 项通过，${fail} 项失败`);

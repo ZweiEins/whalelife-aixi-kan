@@ -145,6 +145,12 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.29
+
+- **修子代理页「页面上下乱抖」**：`load()` 每 1.8 秒 `paint()` → `renderStats()` / `renderCards()` 无条件重写 `#stats`、`#cards`、`#db-stats` 的 `innerHTML`，数据一个字没变也把节点全拆了重建 → 布局反复重算，页面抖、滚动/悬停/选中也跟着乱。现在 `renderStats()`（含 `#banner`/`#db-stats`/`#db-tip`/`#db-msg`）、`renderCards()`、`showModelNote()` 都先算渲染签名，跟上次一样就直接 `return` 一个 DOM 都不碰；卡片区真变了才动，而且复用没变的卡片节点（只换变了的那张），`#card-proc` 常驻节点照旧挂回选中的卡。实测：6.5 秒内（3~4 次轮询）卡片/状态节点全部没被替换，`#cards` 的 MutationObserver 记录 **0 次变更**。
+- 豆包回复里豆包自己写的 `[[img:<图片资源ID>]]`（不是路径）被剥掉，只留我们保存到本地的真路径 —— 否则 WL 会拿那个 ID 去 `/api/media` 请求（403），气泡里会留一个破图占位。
+- 去掉 `subagent_run` / `subagent_status` 返回里的 `link` 与 `hint`（「查看子代理过程 →」那行），主对话不再往气泡里贴这条链接（看过程走侧栏入口/独立页面即可）；工具描述里相应的话也删了。
+
 ### 0.1.28
 
 - **回滚对 WL 宿主的改动**：0.1.26/0.1.27 曾往宿主 `core/ui/` 塞过一份面板脚本、改过 `index.html` 和 `core/web.ts`——那是改 WL 本体，插件审核过不了（`architecture/PLUGINS.md` 也写明插件不得依赖控制台内部 DOM/API）。现已**全部还原**（`index.html`、`web.ts`、`tools/wl-upgrade-patch.mjs` 都回到改动前，`core/ui/subagent-panel.js` 删除），插件不再碰宿主任何文件。
