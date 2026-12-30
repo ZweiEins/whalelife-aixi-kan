@@ -616,29 +616,181 @@ async function fetchMinimaxCredits() {
     grants
   };
 }
+// ── MiniMax 网页网关请求（v0.14）─────────────────────────────
+// 从 agent.minimax.cn 生产 bundle 里还原出来的签名（模块 52724 / 65776 / 62377）：
+//   x-signature = md5("<x-timestamp 秒>" + "I*7Cf%WZ#S&%1RlZJ&C2" + bodyStr)
+//   yy          = md5(encodeURIComponent(hasSearchParamsPath) + "_" + bodyStr + md5(ms) + "ooui")
+// 其中 hasSearchParamsPath = 路径 + "?" + 拼好的全部 query；bodyStr：GET 用 ""，POST 用 "{}"。
+// 网页版请求带这些参数+签名才走真实领取；只有 Bearer + timezone_id 的裸 OAuth 调会被当成"已受理但没落账"
+// （claim_result=1 却 status 仍 2、积分账本不动）。裸 OAuth 保留作兜底。
+const MM_GATEWAY_API = "https://agent.minimax.cn";
+const MM_WEB_SALT = "I*7Cf%WZ#S&%1RlZJ&C2";
+const MM_SIGNIN_STATUS = "/minimax-cloud/api/v1/signin/status";
+const MM_SIGNIN_CLAIM = "/minimax-cloud/api/v1/signin/claim";
+const MM_DAY_STATUS = { 1: "Upcoming", 2: "Claimable", 3: "Claimed", 4: "Disabled" }; // 面板 day status 枚举
+const MM_CLAIM_RESULT = { 1: "Claimed", 2: "AlreadyClaimed" }; // claim_result 枚举
+function mmMd5(s: string): string { return createHash("md5").update(String(s), "utf8").digest("hex"); }
+// 设备/会话标识：网页取 localStorage/sessionStorage，这里进程内固定一份（实测随机值不影响结果）
+const MM_WEB_UUID = mmMd5("wm-buddy-credits-uuid-" + Math.random()).slice(0, 32);
+const MM_WEB_DEVICE_ID = String(10000000 + Math.floor(Math.random() * 90000000));
+function mmWebParams(nowMs: number, token: string): Record<string, string> {
+  const sec = Math.floor(nowMs / 1000);
+  const tz = -60 * new Date().getTimezoneOffset();
+  return {
+    device_platform: "web", biz_id: "3", app_id: "3001", version_code: "22201",
+    unix: String(sec), timezone_offset: String(tz),
+    sys_language: "zh", lang: "zh",
+    uuid: MM_WEB_UUID, device_id: MM_WEB_DEVICE_ID,
+    os_name: "Windows", browser_name: "Chrome",
+    browser_language: "zh-CN", browser_platform: "Win32",
+    user_id: "0", screen_width: "1920", screen_height: "1080",
+    client: "web", token
+  };
+}
+/** 网页网关式请求：返回 { ok, body } 或 { ok:false, error, status }（形状同 minimaxFetch 的结果）。 */
+async function minimaxGatewayFetch(path: string, opts: any = {}): Promise<any> {
+  const a = mmcodeAuth();
+  if (!a || !a.accessToken) return { ok: false, error: "没有 MiniMax 登录态", status: 0 };
+  const method = String(opts.method || "GET").toUpperCase();
+  const bodyStr = method === "POST" ? (typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body ?? {})) : "";
+  const nowMs = Date.parse(new Date().toString());
+  const sec = Math.floor(nowMs / 1000);
+  const params = mmWebParams(nowMs, a.accessToken);
+  const qs = new URLSearchParams(params).toString();
+  const full = path + (path.includes("?") ? "&" : "?") + qs;
+  const yy = mmMd5(encodeURIComponent(full) + "_" + bodyStr + mmMd5(String(nowMs)) + "ooui");
+  const sig = mmMd5(String(sec) + MM_WEB_SALT + bodyStr);
+  const headers: any = {
+    accept: "application/json",
+    "content-type": "application/json",
+    authorization: "Bearer " + a.accessToken,
+    token: a.accessToken,
+    yy,
+    "x-timestamp": String(sec),
+    "x-signature": sig
+  };
+  try {
+    const ac = new AbortController();
+    const timer = setTimeout(() => { try { ac.abort(); } catch {} }, 20000);
+    let res: any;
+    try {
+      res = await fetch(MM_GATEWAY_API + full, { method, headers, ...(method === "POST" ? { body: bodyStr } : {}), signal: ac.signal });
+    } finally { clearTimeout(timer); }
+    if (!res || !res.ok) return { ok: false, error: "MiniMax 网关 HTTP " + (res ? res.status : "?"), status: res ? res.status : 0 };
+    const txt = await res.text();
+    let body: any = null;
+    try { body = JSON.parse(txt); } catch { return { ok: false, error: "MiniMax 网关返回不是 JSON" }; }
+    const code = body?.base_resp?.status_code;
+    if (typeof code === "number" && code !== 0) return { ok: false, error: "MiniMax：" + (body?.base_resp?.status_msg || ("错误码 " + code)) };
+    return { ok: true, body };
+  } catch (e: any) {
+    return { ok: false, error: "MiniMax 网关连接失败：" + String(e?.message || e) };
+  }
+}
+/** signin 两接口专用：先走网页网关（带签名），失败就退回裸 OAuth 老路。 */
+async function minimaxSigninFetch(path: string, opts: any = {}): Promise<any> {
+  const g: any = await minimaxGatewayFetch(path, opts);
+  if (g && g.ok) return g;
+  const legacy = path + (path.includes("?") ? "&" : "?") + "timezone_id=Asia/Shanghai";
+  const r: any = await minimaxFetch(legacy, opts);
+  if (r && r.ok) return r;
+  // 两边都失败：优先报网关的原因（更能说明问题），带上兜底的错误
+  return g && g.error ? { ok: false, error: g.error + (r && r.error ? "（裸 OAuth 兜底也失败：" + r.error + "）" : "") } : r;
+}
 async function minimaxCheckinStatus() {
   if (!mmcodeAuth()) return { ok: false, error: "没有 MiniMax 登录态" };
-  const r: any = await minimaxFetch("/minimax-cloud/api/v1/signin/status?timezone_id=Asia/Shanghai");
+  const r: any = await minimaxSigninFetch(MM_SIGNIN_STATUS);
   if (!r.ok) return { ok: false, error: r.error };
-  const days = Array.isArray(r.body?.data?.days) ? r.body.data.days : [];
+  // 两个接口的 data 段都在 body.data 下（网关 / 裸 OAuth 都是这个形状）
+  const dd = r.body?.data ?? r.body ?? {};
+  const days = Array.isArray(dd.days) ? dd.days : [];
   const today = days.find((d: any) => d && d.is_today === true);
-  const claimed = !!(today && today.status === 3);
-  return { ok: true, todayChecked: claimed, status: today ? (today.status === 3 ? "claimed" : today.status === 2 ? "claimable" : "unavailable") : "unknown", points: today?.points ?? null, bonus: today?.bonus_points ?? null };
+  // day status：1=Upcoming 2=Claimable 3=Claimed 4=Disabled
+  const st = today ? Number(today.status) : 0;
+  const claimed = st === 3;
+  return { ok: true, todayChecked: claimed, status: st === 3 ? "claimed" : st === 2 ? "claimable" : st === 4 ? "disabled" : "unavailable", points: today?.points ?? null, bonus: today?.bonus_points ?? null };
 }
 
+/** MiniMax 积分账本快照（credit/details）：最新发放时间 + 发放笔数 + 剩余合计。
+ *  用来复核「claim 回执说成功、但 signin/status 还停在可领」到底有没有真到账。 */
+async function minimaxCreditSnapshot(): Promise<any> {
+  try {
+    const r: any = await minimaxGatewayFetch("/minimax-cloud/api/v1/credit/details").then((g: any) => (g && g.ok ? g : minimaxFetch("/minimax-cloud/api/v1/credit/details")));
+    if (!r.ok) return { ok: false, error: r.error };
+    const list = Array.isArray(r.body?.details) ? r.body.details : [];
+    let latestAt = 0;
+    let grants = 0;
+    let remaining = 0;
+    for (const g of list) {
+      const ga = Number(g?.granted_at_ms || 0);
+      if (ga > latestAt) latestAt = ga;
+      remaining += Number(g?.remaining_amount || 0);
+      if (Number(g?.granted_amount || 0) > 0) grants++;
+    }
+    return { ok: true, latestAt, grants, remaining: Math.round(remaining * 100) / 100 };
+  } catch (e: any) { return { ok: false, error: String(e?.message || e) }; }
+}
 async function minimaxClaim() {
   if (!mmcodeAuth()) return { ok: false, error: "没有 MiniMax 登录态" };
   const st: any = await minimaxCheckinStatus();
-  if (st.ok && st.todayChecked) return { ok: true, result: "ALREADY_CLAIMED", message: "今天已签到" };
-  const r: any = await minimaxFetch("/minimax-cloud/api/v1/signin/claim?timezone_id=Asia/Shanghai", { method: "POST", body: "{}" });
+  // 1) 面板已经说"今日已签"（网页/别处签过）→ 直接 ALREADY_CLAIMED，别再去 claim、也别报 +400
+  if (st.ok && st.todayChecked) {
+    return { ok: true, result: "ALREADY_CLAIMED", message: "今天已签到" + (st.points != null ? "（今日 " + st.points + " 分）" : "") };
+  }
+  // 2) 记一份账本基线（claim 前）—— 后面用来核对"到底到没到账"
+  const before: any = await minimaxCreditSnapshot();
+  const r: any = await minimaxSigninFetch(MM_SIGNIN_CLAIM, { method: "POST", body: "{}" });
   if (!r.ok) return { ok: false, error: r.error };
   const d = r.body?.data || {};
-  // claim 成功但 status 可能滞后（之前误报“服务器还是未签”）：claim_result=1 且拿到 points 就当成功；status 只是补偿核对。
-  const claimOk = d.claim_result === 1 || Number(d.points) > 0;
-  let after: any = null;
-  if (!claimOk) after = await minimaxCheckinStatus();
-  if (!claimOk && after && after.ok && !after.todayChecked) return { ok: false, error: "信号说是可以领，但服务器那边还是未签" };
-  return { ok: true, result: "CLAIMED", rewardCredits: d.points ?? null, streak: d.day_no ?? null, message: "签到成功 +" + (d.points ?? "?") + " 积分" };
+  const cr = Number(d.claim_result);
+  const streak = d.day_no ?? null;
+  // claim_result 枚举（bundle 模块 81781）：1 = Claimed（本次真领到） / 2 = AlreadyClaimed（今天已领过，幂等重放）
+  if (cr === 2) {
+    return { ok: true, result: "ALREADY_CLAIMED", rewardCredits: 0, streak, already: true,
+      message: "今天已签到" + (streak != null ? "（连续 " + streak + " 天）" : "") };
+  }
+  if (cr !== 1) {
+    return { ok: false, result: "UNKNOWN_CLAIM_RESULT", rewardCredits: 0,
+      error: "上游没给出可识别的领取结果（claim_result=" + (d.claim_result ?? "空") + "），这次不算签成功" };
+  }
+  // cr === 1（Claimed）：仍要复核 —— 上游回执说领了，但漏账/延迟是有过的（旧凭据拿到 claim_result=1 时 status 仍 2、账本不动）。
+  // 复核：① 短轮询 signin/status 直到 todayChecked；② 状态没变就看 credit/details 有没有新增发放/剩余变多；
+  // ③ 两者都没变 → STALE_UPSTREAM（ok=false，不报成功）。
+  const nap = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+  let afterSt: any = null;
+  let verified = false;
+  for (let i = 0; i < 3; i++) {
+    await nap(1500);
+    afterSt = await minimaxCheckinStatus();
+    if (afterSt && afterSt.ok && afterSt.todayChecked) { verified = true; break; }
+  }
+  if (verified) {
+    return { ok: true, result: "CLAIMED", rewardCredits: d.points ?? null, streak, message: "签到成功 +" + (d.points ?? "?") + " 积分" };
+  }
+  const after: any = await minimaxCreditSnapshot();
+  const ledgerMoved = !!(before && before.ok && after && after.ok && (
+    (Number(after.latestAt) > Number(before.latestAt || 0)) ||
+    (Number(after.grants) > Number(before.grants || 0)) ||
+    (Number(after.remaining) > Number(before.remaining || 0) + 0.001)
+  ));
+  if (ledgerMoved) {
+    return {
+      ok: true, result: "CLAIMED", rewardCredits: d.points ?? null, streak, staleStatus: true,
+      message: "签到成功 +" + (d.points ?? "?") + " 积分（积分已到账；上游签到状态还没刷新，卡片可能仍显示「今日未签」）"
+    };
+  }
+  const stReadable = !!(afterSt && afterSt.ok);
+  return {
+    ok: false, result: "STALE_UPSTREAM", rewardCredits: 0,
+    error: stReadable
+      ? "上游回执成功但状态仍可领、积分未到账（疑似上游延迟）"
+      : "上游回执成功但复核失败（签到状态读不到、积分账本也没动）",
+    detail: {
+      status: stReadable ? (afterSt.status || "") : "unknown",
+      before: before && before.ok ? { latestAt: before.latestAt, grants: before.grants, remaining: before.remaining } : null,
+      after: after && after.ok ? { latestAt: after.latestAt, grants: after.grants, remaining: after.remaining } : null
+    }
+  };
 }
 // ── 其他平台（千问办公 / Qoder / MiniMax）在 账号、模型、消耗 三页的只读数据 ──
 function qwenworkAuthInfo() {
@@ -2791,9 +2943,9 @@ function paint(j){
   document.getElementById('autoOn').checked = ac.enabled !== false;
   if (ac.time) document.getElementById('autoTime').value = ac.time;
   const al = ac.last;
-  document.getElementById('autoStamp').textContent = al
-    ? ('上次自动签到 ' + al.day + ' ' + new Date(al.at).toLocaleTimeString() + '：' + (al.text || (al.ok ? '完成' : '失败')))
-    : (ac.enabled === false ? '自动签到关着' : '今天还没到点 / 还没跑过');
+  const autoSet = (ac.enabled === false ? '自动签到已关' : ('自动签到已开：每天 ' + (ac.time || '08:00')));
+  const autoLast = al ? ('上次自动签到 ' + al.day + ' ' + new Date(al.at).toLocaleTimeString() + '：' + (al.text || (al.ok ? '完成' : '失败'))) : '上次自动签到：还没跑过';
+  document.getElementById('autoStamp').textContent = autoSet + ' ｜ ' + autoLast;
   document.getElementById('summary').innerHTML = summaryHtml(j.summary);
   // 有数据的平台卡排前面，未登录 / 读不到的挪到末尾（同 rank 保持固定顺序）
   const platSeqs = [
@@ -3361,10 +3513,16 @@ document.getElementById('autoSave').onclick = async () => {
   const time = document.getElementById('autoTime').value || '08:00';
   try {
     const j = await postJson('/plugins/buddy-credits/auto-checkin', { enabled, time });
-    document.getElementById('autoStamp').textContent = j.autoCheckin && j.autoCheckin.enabled
-      ? ('自动签到已开：每天 ' + j.autoCheckin.time)
-      : '自动签到已关';
-    load(false);
+    const saved = (j && j.autoCheckin) || { enabled, time, last: null };
+    const autoSet = (saved.enabled === false ? '自动签到已关' : ('自动签到已开：每天 ' + (saved.time || time)));
+    const al = saved.last;
+    const autoLast = al ? ('上次自动签到 ' + al.day + ' ' + new Date(al.at).toLocaleTimeString() + '：' + (al.text || (al.ok ? '完成' : '失败'))) : '上次自动签到：还没跑过';
+    // v0.14：保存后立刻回显「当前设置 ｜ 上次自动签到」——别再 load() 把提示冲掉
+    const savedMsg = '已保存 · ' + autoSet + ' ｜ ' + autoLast;
+    document.getElementById('autoStamp').textContent = savedMsg;
+    // 刷新整页数据后，把「已保存 + 当前设置 + 上次自动签到」写回（paint() 不会把这两行弄丢）
+    await load(false);
+    document.getElementById('autoStamp').textContent = savedMsg;
   } catch (e) { document.getElementById('autoStamp').textContent = '保存失败：' + e.message; }
 };
 // ── 消耗页 ──

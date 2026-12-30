@@ -145,6 +145,15 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.37
+
+- **MiniMax 网页端改了签到接口 —— 签到改走网页同款「带签名的网关请求」**：现在网页端要求请求带上整组网关参数（`device_platform=web / biz_id=3 / app_id=3001 / version_code=22201 / unix / timezone_offset / sys_language / lang / uuid / device_id / os_name / browser_name / browser_language / browser_platform / user_id / screen_width / screen_height / client=web` + `token`）以及 `authorization: Bearer`、`x-timestamp`（秒）、`x-signature = md5(timestamp + 盐 + body)`、`yy = md5(encodeURIComponent(带 query 的完整路径) + "_" + body + md5(ms) + "ooui")` 两个签名头。**只带 `Bearer` + `timezone_id` 的裸 OAuth 调 `signin/claim` 会被上游「受理但不落账」**：回执是 `claim_result=1`、`points=400`，可紧接着 `signin/status` 里今天仍是「可领取」、`credit/details` 也没多出新发放、余额不变——界面就会「报签到成功 +400、刷新又显示今日未签」。
+  - 本版新增 `minimaxGatewayFetch`（拼参数 + 算两个签名）给 `signin/status`、`signin/claim` 和 `credit/details` 用；**裸 OAuth 老路保留作兜底**（网关请求失败自动回退）。
+  - `claim_result` 语义按网页端枚举处理：**1 = Claimed（本次真领到）、2 = AlreadyClaimed（今天已领过）**，所以 `2` 统一回「今天已签到」、**不再报 +400**；只有 `1` 才继续往下核对。
+  - 拿到 `1` 也不再盲信：短轮询 `signin/status`（3 × 1.5 秒）看到今天变「已签」才算成功；状态没变就查 `credit/details` 有没有新增发放/剩余变多（有则算成功并标注「积分已到账、上游状态滞后」）；两样都没变 → 返回 `STALE_UPSTREAM`（`ok:false`，不报成功）。
+  - 面板 `status` 已经是「已签」（当天在网页端签过）时直接回「今天已签到」，不再去 `claim`、也不再显示「今日未签」。
+- **修复「自动签到」保存提示被冲掉**：以前点了「存」只闪一下「自动签到已开：每天 HH:MM」，紧接着整页刷新就把提示覆盖成「上次自动签到 2026-12-30 08:00:29：…」，看起来像没存住。现在 `autoStamp` 固定显示两段——「当前设置（自动签到已开/已关，每天 HH:MM）｜ 上次自动签到 …」——保存成功后还会回显「已保存 · …」，刷新后也不会被冲掉。
+
 ### 0.1.36
 
 - 版本号正式升到 0.1.36（0.1.35 曾同名重打过，附件内容变过，这次起版本号与包一一对应）。
