@@ -150,7 +150,7 @@ subagent_run({ task: "接着把剩下两个文件看完", resume: "sa-20261229-1
 本插件**不硬依赖** hands（`depends` 里没写它）。它运行时探测 `ctx.tools.list()`：
 
 - **装了** → 子代理能用 `hands_list / hands_read / hands_write / hands_run / hands_node`。
-- **没装 / 没启用** → `subagent_run` 如实报「「手」插件不可用：缺少工具 hands_list…」，不会退回内置的文件/pwsh。
+- **没装 / 没启用** → 不再把运行判失败：本次运行按「真的装了的工具」过滤一遍（缺的直接丢掉，清单为空就不给模型传工具），**纯问答照常跑**；事件轨迹里记一条 `tools_missing` 提示（缺哪些、还剩哪些），不会退回内置的文件/pwsh。要读写文件/跑命令还是得装 hands。
 
 hands 是**别人（管理员）的社区插件**，**不是本插件写的、不是 WhaleLife 官方组件、也不包含在本插件包里**：
 

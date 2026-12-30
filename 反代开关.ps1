@@ -1,5 +1,6 @@
 ﻿# WorkBuddy 本地反代开关：按 ~/.waygate 与 ~/.waygate<数字> 下的凭证自动起停。
-# 端口从 8786 起顺排；被别的程序占着的端口直接跳过；只结束确认属于 wb 的进程。
+# 端口从 8786 起顺排（跳过 8788：那是 MiniMax 反代 waygate-mmcode 的默认端口）；被别的程序占着的端口直接跳过；
+# 只结束确认属于 wb 的进程（waygate-mmcode 不算 wb，不会被当成号的 wb 反代）。
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File 反代开关.ps1 [-Stop] [-NoCheckin]
 [CmdletBinding()]
 param(
@@ -8,6 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $BASE_PORT = 8786
+$MMCODE_PORT = 8788   # MiniMax 反代 waygate-mmcode 的默认端口，号的 wb 反代不能用这个端口
 
 function Get-WbCmd {
   foreach ($c in @((Join-Path $env:APPDATA 'npm\wb.cmd'), (Join-Path $env:APPDATA 'npm\wb.ps1'))) {
@@ -36,19 +38,21 @@ function Get-WaygateHomes {
   return @($out | Sort-Object Num)
 }
 
-# 查端口占用者，并判断它是不是 wb（看命令行里有没有 waygate）
+# 查端口占用者，并判断它是不是 wb（看命令行里有没有 waygate；waygate-mmcode 是 MiniMax 反代，不算 wb）
 function Get-PortOwner([int]$Port) {
   $c = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1
   if (-not $c) { return $null }
   $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $($c.OwningProcess)" -ErrorAction SilentlyContinue
   $cmdline = if ($proc) { [string]$proc.CommandLine } else { '' }
   $name = if ($proc) { [string]$proc.Name } else { '?' }
+  $isMm = ($cmdline -match 'waygate-mmcode')
   return [pscustomobject]@{
     Port        = $Port
     Pid         = [int]$c.OwningProcess
     Name        = $name
     CommandLine = $cmdline
-    IsWb        = ($cmdline -match 'waygate')
+    IsWb        = ((-not $isMm) -and ($cmdline -match 'waygate|wb-proxy'))
+    IsMm        = $isMm
   }
 }
 
@@ -63,15 +67,25 @@ if (-not $homes.Count) {
   exit 1
 }
 
-# 排端口：每个号一个，从 8786 起，遇到非 wb 的占用就往后挪
+# 排端口：每个号一个，从 8786 起，跳过 8788（MiniMax 反代 waygate-mmcode 的默认端口，跟 index.ts 的 accountPort 一致），
+# 遇到非 wb 的占用就往后挪；被 mmcode 占着也跳过（它不是 wb）。
 $plan = @()
 $port = $BASE_PORT
 foreach ($h in $homes) {
   while ($true) {
+    if ($port -eq $MMCODE_PORT) {
+      Write-Host ("端口 {0} 留给 MiniMax 反代 waygate-mmcode，跳过" -f $port)
+      $port++
+      continue
+    }
     $owner = Get-PortOwner $port
     if (-not $owner) { break }
     if ($owner.IsWb) { break }
-    Write-Host ("端口 {0} 被 {1}（PID {2}）占着，不是 wb，跳过" -f $port, $owner.Name, $owner.Pid)
+    if ($owner.IsMm) {
+      Write-Host ("端口 {0} 被 MiniMax 反代 waygate-mmcode（PID {1}）占着，跳过" -f $port, $owner.Pid)
+    } else {
+      Write-Host ("端口 {0} 被 {1}（PID {2}）占着，不是 wb，跳过" -f $port, $owner.Name, $owner.Pid)
+    }
     $port++
   }
   $plan += [pscustomobject]@{ Home = $h; Port = $port; Owner = (Get-PortOwner $port) }

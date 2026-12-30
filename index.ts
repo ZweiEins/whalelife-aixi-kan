@@ -882,7 +882,7 @@ function discoverAccounts() {
       add(full, idx(name));
     } catch {}
   }
-  for (let i = 0; i < found.length; i++) if (!Number(found[i].port)) found[i].port = BASE_PORT + i;
+  for (let i = 0; i < found.length; i++) if (!Number(found[i].port)) found[i].port = accountPort(i);
   // 国际版：.wb-proxy 是号 1，.wb-proxy2… 依次往后，端口从 8377 顺排；没登录的也列出来，页面上点「登录」就行
   const addIntl = (homeDir: string, index: number) => {
     const credentialPath = join(homeDir, "auth.json");
@@ -994,9 +994,10 @@ function expireMs(pkg: any) {
   return 0;
 }
 
-/** 反代端口：号 1 是 8786，号 2 是 8787，跟 反代开关.ps1 的顺排一致；国际版固定 8377 */
+/** 反代端口：号 1 是 8786，号 2 是 8787，之后顺排；8788 是 MiniMax 反代 waygate-mmcode 的默认端口，必须跳过（号 3 = 8789）。国际版固定 8377，不占这一段 */
 function accountPort(index: number) {
-  return BASE_PORT + Math.max(0, index);
+  const p = BASE_PORT + Math.max(0, index);
+  return p >= MMCODE_PORT ? p + 1 : p;
 }
 function portOf(account: any, index: number) {
   const p = Number(account?.port);
@@ -1443,7 +1444,10 @@ async function portOwner(port: number): Promise<PortOwner | null> {
     const j = JSON.parse(line);
     if (!j.live) return null;
     const cmd = String(j.cmd || "");
-    return { pid: Number(j.pid) || 0, name: String(j.name || ""), cmd, isWb: /waygate|wb-proxy/i.test(cmd), isMm: /waygate-mmcode/i.test(cmd) };
+    const isMm = /waygate-mmcode/i.test(cmd);
+    // waygate-mmcode 的命令行里也有 waygate，先把 mmcode 排掉，否则 MiniMax 反代会被当成某个号的 wb 反代
+    const isWb = !isMm && /waygate|wb-proxy/i.test(cmd);
+    return { pid: Number(j.pid) || 0, name: String(j.name || ""), cmd, isWb, isMm };
   } catch {
     return { pid: 0, name: "", cmd: "", isWb: false, unknown: true };
   }
@@ -1466,7 +1470,7 @@ async function startRelay(account: any, index: number) {
     setRelayIntent(account.id, true);
     return { ok: true, port, online: true, already: true };
   }
-  if (owner) return { ok: false, port, error: "端口 " + port + " 被 " + (owner.name || "别的程序") + "（PID " + owner.pid + "）占着，不是 wb，没动它" };
+  if (owner) return { ok: false, port, error: "端口 " + port + " 被 " + (owner.name || "别的程序") + "（PID " + owner.pid + "）占着，" + (owner.isMm ? "是 MiniMax 反代 waygate-mmcode，不是这个号的 wb 反代" : "不是 wb") + "，没动它" };
   const home = accountHome(account);
   const intl = isIntl(account);
   if (!intl && (!home || !existsSync(home))) return { ok: false, port, error: "找不到这个号的 waygate 目录（" + (home || "空") + "）" };
@@ -1499,7 +1503,7 @@ async function stopRelay(account: any, index: number) {
     return { ok: true, port, online: false, already: true };
   }
   if (owner.unknown) return { ok: false, port, error: "查不出端口 " + port + " 上是谁，没动" };
-  if (!owner.isWb) return { ok: false, port, error: "端口 " + port + " 上是 " + (owner.name || "别的程序") + "（PID " + owner.pid + "），命令行里没有 waygate，没动它" };
+  if (!owner.isWb) return { ok: false, port, error: "端口 " + port + " 上是 " + (owner.name || "别的程序") + "（PID " + owner.pid + "），" + (owner.isMm ? "命令行是 waygate-mmcode（MiniMax 反代）" : "命令行里没有 waygate") + "，没动它" };
   const r = await psRun("Stop-Process -Id " + owner.pid + " -Force -ErrorAction SilentlyContinue; 'ok'");
   if (!/ok/.test(r.out)) return { ok: false, port, error: (r.err || "停止进程失败").slice(0, 300) };
   for (let i = 0; i < 20; i++) {
@@ -2234,14 +2238,14 @@ function renderPage() {
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WorkBuddy</title>
 <style>
-:root{color-scheme:light dark;--accent:#3f7ad6;--warn:#b42318;--ok:#15803d;--card:#fff;--line:#e2e8f0;--bg:#f5f7fa;--fg:#1f2933;--muted:#667085;--soft:#f8fafc;--track:#eef2f6}
-@media(prefers-color-scheme:dark){:root{--card:#1e2128;--line:#2c313a;--bg:#15171c;--fg:#e6e8eb;--muted:#98a2b3;--soft:#232730;--accent:#7aa7ec;--warn:#f97066;--ok:#4ade80;--track:#2a2f38}}
+:root{color-scheme:light dark;--accent:#3f7ad6;--warn:#b42318;--ok:#15803d;--card:#fff;--line:#e2e8f0;--bg:#f5f7fa;--fg:#1f2933;--muted:#667085;--soft:#f8fafc;--track:#eef2f6;--radius:14px;--shadow:0 1px 2px rgba(16,24,40,.05),0 8px 20px -12px rgba(16,24,40,.16)}
+@media(prefers-color-scheme:dark){:root{--card:#1e2128;--line:#2c313a;--bg:#15171c;--fg:#e6e8eb;--muted:#98a2b3;--soft:#232730;--accent:#7aa7ec;--warn:#f97066;--ok:#4ade80;--track:#2a2f38;--shadow:0 1px 2px rgba(0,0,0,.45),0 8px 22px -12px rgba(0,0,0,.75)}}
 *{box-sizing:border-box}
 .wrap{max-width:1240px;margin:0 auto}
 .tabs{display:flex;gap:6px;margin-bottom:12px}
 .tabs button{padding:5px 16px;border-radius:8px 8px 0 0;background:var(--card)}
 .tabs button.on{border-color:var(--accent);color:var(--accent);font-weight:600}
-.rowbtns{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.rowbtns{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
 #accList{grid-template-columns:repeat(auto-fill,minmax(430px,660px))}
 .accnew{display:flex;align-items:stretch;gap:0}
 .pfx{font:12px/1.6 ui-monospace,Consolas,monospace;color:var(--muted);background:var(--soft);border:1px solid var(--line);border-right:0;border-radius:6px 0 0 6px;padding:4px 7px;user-select:none}
@@ -2259,6 +2263,8 @@ body{margin:0;padding:16px 18px 28px;font:14px/1.55 system-ui,"Segoe UI","Micros
 .top{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px;padding:10px 12px;background:var(--card);border:1px solid var(--line);border-radius:10px}
 button{padding:5px 12px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;font:inherit;font-size:13px}
 button:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.btn-primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.btn-primary:hover:not(:disabled){background:var(--accent);color:#fff;border-color:var(--accent)}
 button:disabled{opacity:.55;cursor:default}
 .thr{display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px}
 .thr input{width:66px;padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--soft);color:var(--fg);font:inherit;font-size:12px}
@@ -2271,7 +2277,7 @@ button:disabled{opacity:.55;cursor:default}
 .summary{display:flex;gap:18px;flex-wrap:wrap;align-items:baseline;padding:10px 14px;margin-bottom:14px;background:var(--card);border:1px solid var(--line);border-radius:10px;font-size:13px;color:var(--muted)}
 .summary b{color:var(--fg);font-size:15px}
 .summary .up{color:var(--ok)} .summary .down{color:var(--warn)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:14px;align-items:start}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:16px;align-items:start}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
 .card.low{border-color:var(--warn)}
 .head{display:flex;align-items:center;gap:8px;margin-bottom:2px}
@@ -2288,7 +2294,7 @@ button.arming{color:var(--warn);border-color:var(--warn);background:color-mix(in
 #stopAll.arming{border-color:var(--warn);color:var(--warn)}
 button:disabled{opacity:.45;cursor:not-allowed}
 button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
-.big{font-size:30px;font-weight:700;margin:4px 0 0;line-height:1.2}
+.big{font-size:26px;font-weight:700;margin:4px 0 0;line-height:1.2;font-variant-numeric:tabular-nums}
 .big small{font-size:13px;font-weight:400;color:var(--muted);margin-left:4px}
 .muted{color:var(--muted);font-size:12px}
 .spark{margin:10px 0 4px;color:var(--accent)}
@@ -2332,12 +2338,170 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
 .urow .ub{flex:1;height:6px;background:var(--track);border-radius:999px;overflow:hidden}
 .urow .ub i{display:block;height:100%;background:var(--accent);border-radius:999px}
 .urow .uv{width:130px;text-align:right;color:var(--muted);white-space:nowrap}
+/* ==== 积分页视觉重排（作用域 #viewCredits，其它页签不受影响）==== */
+#viewCredits .ctop{border-radius:var(--radius);box-shadow:var(--shadow);padding:10px 14px;gap:10px}
+#viewCredits .ctop.sub{padding:8px 14px;margin-top:8px;background:var(--soft);box-shadow:none}
+#viewCredits .banner{border-radius:10px;border-left-width:3px;padding:10px 14px;line-height:1.6}
+#viewCredits .summary{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch;padding:10px;margin-bottom:14px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);font-size:13px;color:var(--muted)}
+#viewCredits .summary .sitem{display:flex;flex-direction:column;gap:3px;flex:1 1 auto;min-width:0;padding:7px 12px;background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 65%,transparent);border-radius:10px}
+#viewCredits .summary .sl{font-size:11px;line-height:1.25;color:var(--muted)}
+#viewCredits .summary .sv{font-size:15px;font-weight:700;line-height:1.3;color:var(--fg);font-variant-numeric:tabular-nums;word-break:break-word}
+#viewCredits .summary .sv.sm{font-size:13px;font-weight:600}
+#viewCredits .summary .sv .up{color:var(--ok)}
+#viewCredits .summary .sv .down{color:var(--warn)}
+#viewCredits .grid{grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:16px;align-items:start}
+#viewCredits .grid>*{min-width:0}
+#viewCredits .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow)}
+#viewCredits .card.low{border-color:color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warn) 4%,var(--card))}
+#viewCredits .card.muted{background:var(--soft);border-style:dashed;box-shadow:none;text-align:center;padding:22px 16px;font-size:13px}
+#viewCredits .card.err{border-color:color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warn) 6%,var(--card));box-shadow:none;color:var(--warn);font-size:13px;padding:16px 18px}
+#viewCredits .head{align-items:center;gap:8px;flex-wrap:wrap;padding-bottom:9px;margin-bottom:11px;border-bottom:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
+#viewCredits .name{font-weight:600;font-size:15px}
+#viewCredits .pill{font-size:11px;font-weight:600;padding:2px 9px;border-radius:999px}
+#viewCredits .cbal{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+#viewCredits .big{margin:0;font-size:25px;font-weight:700;line-height:1.15;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+#viewCredits .big small{font-size:12px;font-weight:400;color:var(--muted);margin-left:5px;letter-spacing:0}
+#viewCredits .cbal .low{margin-top:0}
+#viewCredits .cmeta{margin-top:3px;line-height:1.5}
+#viewCredits .err{margin-top:4px;line-height:1.55}
+#viewCredits .spark{margin:12px 0 2px}
+#viewCredits .spark .muted{font-size:12px}
+#viewCredits .spark svg+.muted{margin-top:4px}
+#viewCredits .spark .up{color:var(--ok)}
+#viewCredits .spark .down{color:var(--warn)}
+#viewCredits .pkgs{grid-template-columns:repeat(auto-fill,minmax(min(170px,100%),1fr));gap:8px;margin-top:12px;max-height:136px;padding-right:2px}
+#viewCredits .pkgs .empty{grid-column:1/-1;margin-top:2px}
+#viewCredits .pkg{background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 55%,transparent);border-radius:10px;padding:8px 10px}
+#viewCredits .bar{height:5px;margin:6px 0 5px}
+#viewCredits .pkg .v b{font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
+#viewCredits .rowbtns{margin-top:12px;padding-top:10px;border-top:1px dashed var(--line)}
+#viewCredits #platforms .card{border-left:3px solid color-mix(in srgb,var(--accent) 65%,var(--line));background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 5%,var(--card)),var(--card) 66px)}
+#viewCredits #platforms .card.low{border-left-color:color-mix(in srgb,var(--warn) 65%,var(--line))}
+#viewCredits #platforms .head{border-bottom-style:dashed;border-bottom-color:color-mix(in srgb,var(--accent) 28%,var(--line))}
+/* ==== 消耗页视觉重排（作用域 #viewUsage，与积分页同一套语言）==== */
+#viewUsage .top{border-radius:var(--radius);box-shadow:var(--shadow);padding:10px 14px;gap:10px}
+#viewUsage .grid{display:block}
+#viewUsage .ugrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:16px;align-items:stretch}
+#viewUsage .ugrid>*{min-width:0}
+#viewUsage .ugrid.plat{grid-template-columns:1fr;gap:12px}
+#viewUsage .usum{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch;padding:10px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);font-size:13px;color:var(--muted)}
+#viewUsage .usum .sitem{display:flex;flex-direction:column;gap:3px;flex:1 1 auto;min-width:0;padding:7px 12px;background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 65%,transparent);border-radius:10px}
+#viewUsage .usum .sl{font-size:11px;line-height:1.25;color:var(--muted)}
+#viewUsage .usum .sv{font-size:15px;font-weight:700;line-height:1.3;color:var(--fg);font-variant-numeric:tabular-nums;word-break:break-word}
+#viewUsage .usec{display:flex;align-items:center;gap:10px;margin:18px 0 10px;font-size:12px;font-weight:600;color:var(--muted)}
+#viewUsage .usum+.usec{margin-top:14px}
+#viewUsage .usec::after{content:'';flex:1;height:1px;background:var(--line)}
+#viewUsage .card{display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow)}
+#viewUsage .ugrid>.card{height:100%}
+#viewUsage .ugrid>.card>.ufoot{margin-top:auto}
+#viewUsage .card.muted{background:var(--soft);border-style:dashed;box-shadow:none;text-align:center;padding:22px 16px;font-size:13px}
+#viewUsage .card.err{border-color:color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warn) 6%,var(--card));box-shadow:none;color:var(--warn);font-size:13px;padding:16px 18px}
+#viewUsage .head{align-items:center;gap:8px;flex-wrap:wrap;padding-bottom:9px;margin-bottom:11px;border-bottom:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
+#viewUsage .name{font-weight:600;font-size:15px}
+#viewUsage .pill{font-size:11px;font-weight:600;padding:2px 9px;border-radius:999px}
+#viewUsage .big{margin:0;font-size:25px;font-weight:700;line-height:1.15;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+#viewUsage .big small{font-size:12px;font-weight:400;color:var(--muted);margin-left:5px;letter-spacing:0}
+#viewUsage .cmeta{margin-top:3px;line-height:1.5}
+#viewUsage .ufoot{margin-top:10px;padding-top:9px;border-top:1px dashed var(--line)}
+#viewUsage .err{margin-top:4px;line-height:1.55}
+#viewUsage .usub{margin:14px 0 6px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--muted)}
+#viewUsage .ulist{max-height:220px;overflow:auto;padding-right:2px}
+#viewUsage .uplt{display:flex;gap:16px;align-items:stretch}
+#viewUsage .uplt-main{flex:0 0 180px;min-width:0;display:flex;flex-direction:column;justify-content:center}
+#viewUsage .uplt-side{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;justify-content:center}
+#viewUsage .uplt-side .usub{margin-top:0}
+#viewUsage .uplt .ulist{max-height:104px}
+#viewUsage .ulist::-webkit-scrollbar{width:6px}
+#viewUsage .ulist::-webkit-scrollbar-thumb{background:var(--line);border-radius:999px}
+#viewUsage .uchart{display:flex;align-items:flex-end;gap:6px;height:56px;margin:10px 0 4px;padding:6px 8px;background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 55%,transparent);border-radius:10px}
+#viewUsage .ubar{flex:1;display:flex;align-items:flex-end;height:44px;background:color-mix(in srgb,var(--track) 70%,transparent);border-radius:5px;overflow:hidden}
+#viewUsage .ubar i{display:block;width:100%;background:var(--accent);border-radius:5px}
+#viewUsage .udays{display:flex;gap:6px;padding:0 8px}
+#viewUsage .udays span{flex:1;text-align:center;font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}
+#viewUsage .urow{display:flex;align-items:center;gap:10px;font-size:12px;margin-top:5px;padding:6px 8px;background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 45%,transparent);border-radius:8px}
+#viewUsage .urow .un{flex:1 1 auto;width:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg)}
+#viewUsage .urow .ub{flex:0 0 84px;width:auto;height:6px;background:var(--track);border-radius:999px;overflow:hidden}
+#viewUsage .urow .ub i{display:block;height:100%;background:var(--accent);border-radius:999px}
+#viewUsage .urow .uv{flex:0 0 auto;width:auto;min-width:96px;text-align:right;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+#viewUsage .urow .uv b{color:var(--fg);font-weight:700}
+#viewUsage .urow.z{opacity:.55}
+#viewUsage .urow.z .ub i{background:var(--muted)}
+#viewUsage .uzero{margin-top:8px}
+#viewUsage .uzero summary{cursor:pointer;font-size:11px;color:var(--muted);padding:4px 2px;user-select:none}
+#viewUsage .uzero summary:hover{color:var(--accent)}
+#viewUsage .uonly{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;padding:10px 12px;background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 55%,transparent);border-radius:10px}
+#viewUsage .uonly .ul{font-size:11px;color:var(--muted)}
+#viewUsage .uonly .uv2{font-size:17px;font-weight:700;color:var(--fg);font-variant-numeric:tabular-nums}
+#viewUsage .empty{margin-top:6px}
+/* ==== 模型页视觉重排（作用域 #viewModels，与积分/消耗页同一套语言）==== */
+#viewModels .top{border-radius:var(--radius);box-shadow:var(--shadow);padding:10px 14px;gap:10px}
+#viewModels .mnote{margin:0 0 12px 2px;line-height:1.6;color:var(--muted);font-size:12px}
+#viewModels .grid{grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:16px;align-items:start}
+#viewModels .grid>*{min-width:0}
+#viewModels .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow)}
+#viewModels .card.muted{background:var(--soft);border-style:dashed;box-shadow:none;text-align:center;padding:22px 16px;font-size:13px}
+#viewModels .card.err{border-color:color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warn) 6%,var(--card));box-shadow:none;color:var(--warn);font-size:13px;padding:16px 18px}
+#viewModels .head{align-items:center;gap:8px;flex-wrap:wrap;padding-bottom:9px;margin-bottom:11px;border-bottom:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
+#viewModels .name{font-weight:600;font-size:15px}
+#viewModels .sub{font-size:12px;color:var(--muted)}
+#viewModels .mdl .head{align-items:center;flex-wrap:wrap;margin-bottom:11px}
+#viewModels .mdl .head button{margin-left:auto}
+#viewModels .mhint{flex:0 0 auto;font-size:11px;font-weight:600;padding:2px 9px;border-radius:999px;border:1px solid color-mix(in srgb,var(--warn) 45%,transparent);color:var(--warn)}
+#viewModels .merr{margin:0 0 10px;padding:8px 12px;font-size:12px;line-height:1.55;color:var(--warn);background:color-mix(in srgb,var(--warn) 6%,var(--card));border:1px solid color-mix(in srgb,var(--warn) 28%,var(--line));border-radius:10px}
+#viewModels .merr.plain{color:var(--muted);background:var(--soft);border-color:color-mix(in srgb,var(--line) 60%,transparent)}
+#viewModels details.mraw{margin-top:8px;font-size:11px;color:var(--muted)}
+#viewModels details.mraw summary{cursor:pointer;user-select:none;color:var(--muted)}
+#viewModels details.mraw summary:hover{color:var(--accent)}
+#viewModels details.mraw pre{margin:6px 0 0;padding:8px 10px;background:var(--soft);border:1px solid var(--line);border-radius:8px;font:11px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:150px;overflow:auto;color:var(--muted)}
+#viewModels .mlist{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:6px;margin-top:10px}
+@media(max-width:760px){#viewModels .mlist{grid-template-columns:1fr}}
+#viewModels .mrow{display:flex;align-items:center;gap:10px;background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 45%,transparent);border-radius:8px;padding:6px 10px;font-size:12px}
+#viewModels .mrow.no{opacity:.62}
+#viewModels .mrow .mn{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg)}
+#viewModels .mrow .mn em{font-style:normal;font-size:10px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:0 5px;margin-left:4px}
+#viewModels .mrow .mx{flex:0 0 auto;min-width:44px;text-align:right;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+#viewModels .mrow .mk{flex:0 0 auto;min-width:56px;text-align:center;font-size:11px;font-weight:600;padding:1px 8px;border-radius:999px;border:1px solid var(--line)}
+#viewModels .mrow .mk.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent);background:color-mix(in srgb,var(--ok) 8%,transparent)}
+#viewModels .mrow .mk.no{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
+#viewModels .mrow .mk.unk{color:var(--muted)}
+#viewModels .mstat{flex:0 0 auto;font-size:11px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums}
+#viewModels .empty{margin-top:6px}
+#viewModels .usec{grid-column:1/-1;display:flex;align-items:center;gap:10px;margin:2px 0 -4px;font-size:12px;font-weight:600;color:var(--muted)}
+#viewModels .usec::after{content:'';flex:1;height:1px;background:var(--line)}
+@media(max-width:760px){
+  #viewModels .grid{grid-template-columns:1fr}
+  #viewModels .card{padding:14px}
+  #viewModels .mrow{gap:8px;padding:6px 8px}
+  #viewModels .mrow .mk{min-width:48px}
+}
+@media(max-width:760px){
+  #viewUsage .ugrid{grid-template-columns:1fr}
+  #viewUsage .uplt{flex-direction:column;gap:10px}
+  #viewUsage .uplt-main{flex:0 0 auto}
+  #viewUsage .uplt .ulist{max-height:150px}
+  #viewUsage .card{padding:14px}
+  #viewUsage .usum{gap:6px;padding:8px}
+  #viewUsage .usum .sitem{flex:1 1 calc(50% - 6px);padding:6px 10px}
+  #viewUsage .big{font-size:23px}
+  #viewUsage .urow{gap:8px;padding:6px}
+  #viewUsage .urow .ub{flex:0 0 48px}
+  #viewUsage .urow .uv{min-width:0}
+}
+@media(max-width:760px){
+  #viewCredits .grid{grid-template-columns:1fr}
+  #viewCredits .card{padding:14px}
+  #viewCredits .summary{gap:6px;padding:8px}
+  #viewCredits .summary .sitem{flex:1 1 calc(50% - 6px);padding:6px 10px}
+  #viewCredits .pkgs{grid-template-columns:1fr}
+  #viewCredits .big{font-size:23px}
+}
+@media(max-width:760px){.grid{grid-template-columns:1fr}#accList{grid-template-columns:1fr}.urow .un{width:110px}.urow .uv{width:92px}.mlist{grid-template-columns:1fr}}
 </style></head><body>
 <div class="wrap">
 <div class="tabs"><button data-tab="credits" class="on">积分</button><button data-tab="accounts">账号</button><button data-tab="models">模型</button><button data-tab="usage">消耗</button><a class="tab link" data-wl-hash="plugin:buddy-credits%2Fsubagent" href="/#plugin:buddy-credits%2Fsubagent" target="_top" style="text-decoration:none;display:inline-flex;align-items:center">子代理 →</a></div>
 <div id="viewCredits">
-<div class="top">
-  <span class="tools"><button id="refresh">刷新</button><button id="checkin">签到（全部）</button></span>
+<div class="top ctop">
+  <span class="tools"><button id="refresh" class="btn-primary">刷新</button><button id="checkin" class="btn-primary">签到（全部）</button></span>
   <span class="vsep"></span>
   <span class="tools"><button id="startAll">启动反代</button><button id="stopAll">停止反代</button></span>
   <span id="ciStamp" class="stamp ci"></span>
@@ -2346,7 +2510,7 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
   <span class="vsep"></span>
   <span id="stamp" class="stamp"></span>
 </div>
-<div class="top" style="padding:6px 12px;margin-top:-6px">
+<div class="top ctop sub">
   <span class="thr"><label><input type="checkbox" id="autoOn"> 自动签到</label> 每天 <input id="autoTime" type="time" step="60" style="width:96px"> <button id="autoSave">存</button></span>
   <span id="autoStamp" class="stamp"></span>
   <span class="grow"></span>
@@ -2380,7 +2544,7 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
   <span id="mdlStamp" class="stamp"></span>
   <button id="mdlRefresh">刷新清单</button>
 </div>
-<div class="muted" style="margin-bottom:10px">国内版：清单由上游按账号返回，列出来就是能选的。国际版：wb-proxy 里是一张静态表，得对每个模型发一次最小请求问上游，才知道能不能选（点卡片上的「探测可用性」）。</div>
+<div class="muted mnote">国内版：清单由上游按账号返回，列出来就是能选的。国际版：wb-proxy 里是一张静态表，得对每个模型发一次最小请求问上游，才知道能不能选（点卡片上的「探测可用性」）。</div>
 <div id="mdlList" class="grid">加载中…</div>
 </div>
 <div id="viewUsage" style="display:none">
@@ -2406,6 +2570,12 @@ function syncWlLinks() {
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const rnd = (n) => Math.round(Number(n) * 100) / 100;
 const fmt = (n) => Number(n) >= 10000 ? (Math.round(Number(n) / 100) / 100) + ' 万' : String(rnd(n));
+// j.platforms 有两种形态：数组（models/usage/accounts 接口）或带 accounts 的对象
+function platList(p){ return Array.isArray(p) ? p : (p && Array.isArray(p.accounts) ? p.accounts : []); }
+// 稳定排序：rank 小的排前面，同 rank 保持原来的相对顺序
+function stableSort(list, rank){
+  return (list || []).map((v, i) => ({ v, i })).sort((a, b) => (rank(a.v) - rank(b.v)) || (a.i - b.i)).map((x) => x.v);
+}
 function delta(n){
   const v = rnd(n);
   if (!v) return { text: '±0', cls: '' };
@@ -2449,29 +2619,30 @@ function card(a, threshold){
   const sub = (a.nickname && a.nickname !== a.label ? '<span class="sub">' + esc(a.label) + '</span>' : '')
     + (a.kind === 'intl' ? '<span class="sub">海外版</span>' : '');
   const relay = '<button class="pill link ' + (a.relayOnline ? 'on' : 'off') + '" data-relay="' + (a.relayOnline ? 'stop' : 'start') + '" data-id="' + esc(a.id) + '" title="' + (a.relayOnline ? '停掉这个号的 wb 反代' : '启动这个号的 wb 反代') + '">反代 ' + esc(a.port) + (a.relayOnline ? ' 在线' : ' 离线') + '</button>';
-  if (!a.loggedIn) return '<div class="card low"><div class="head"><span class="name">' + title + '</span>' + sub + relay + '</div><div class="err">' + esc(a.error || '未登录') + '</div></div>';
+  if (!a.loggedIn) return '<div class="card acct low"><div class="head"><span class="name">' + title + '</span>' + sub + relay + '</div><div class="err">' + esc(a.error || '未登录') + '</div></div>';
   const low = typeof a.total === 'number' && a.total < threshold;
   const pkgs = (a.packages || []).map(pkgHtml).join('') || '<div class="empty">这个号当下没有剩余积分包。</div>';
-  return '<div class="card' + (low ? ' low' : '') + '">'
+  return '<div class="card acct' + (low ? ' low' : '') + '">'
     + '<div class="head"><span class="name">' + title + '</span>' + sub + relay + '</div>'
     + (a.error ? '<div class="err">' + esc(a.error) + '</div>' : '')
-    + '<div class="big">' + fmt(a.total ?? 0) + '<small>可用积分</small></div>'
-    + (low ? '<div class="low">低于提醒线 ' + threshold + ' 分</div>' : '')
-    + '<div class="muted" style="margin-top:2px">登录态到期：' + esc(a.tokenExpiresAt || '未知') + (a.tokenExpiresInHours != null ? '（剩 ' + a.tokenExpiresInHours + ' 小时）' : '') + '</div>'
+    + '<div class="cbal"><div class="big">' + fmt(a.total ?? 0) + '<small>可用积分</small></div>'
+    + (low ? '<div class="low">低于提醒线 ' + threshold + ' 分</div>' : '') + '</div>'
+    + '<div class="muted cmeta">登录态到期：' + esc(a.tokenExpiresAt || '未知') + (a.tokenExpiresInHours != null ? '（剩 ' + a.tokenExpiresInHours + ' 小时）' : '') + '</div>'
     + spark(a.samples)
     + '<div class="pkgs">' + pkgs + '</div></div>';
 }
 function summaryHtml(s){
   if (!s) return '';
   const t = delta(s.todayUsage), w = delta(s.weekUsage);
-  const parts = ['<span><b>' + fmt(s.grandTotal != null ? s.grandTotal : s.total) + '</b> 分合计</span>'];
+  const item = (label, value) => '<div class="sitem"><span class="sl">' + label + '</span><b class="sv">' + value + '</b></div>';
+  const parts = [item('合计', fmt(s.grandTotal != null ? s.grandTotal : s.total) + ' 分')];
   if (s.platforms && s.platforms.length) {
-    parts.push('<span>含 ' + s.platforms.map((p) => esc(p.name) + ' ' + fmt(p.remaining)).join(' · ') + '</span>');
+    parts.push('<div class="sitem"><span class="sl">含</span><b class="sv sm">' + s.platforms.map((p) => esc(p.name) + ' ' + fmt(p.remaining)).join(' · ') + '</b></div>');
   }
-  parts.push('<span>' + s.loggedIn + ' 个号 · ' + s.pkgCount + ' 个积分包</span>',
-    '<span>今日 <b class="' + t.cls + '">' + t.text + '</b></span>',
-    '<span>近 7 天 <b class="' + w.cls + '">' + w.text + '</b></span>');
-  if (s.expireSoonCount) parts.push('<span>7 天内到期 <b class="down">' + fmt(s.expireSoonPoints) + '</b> 分（' + s.expireSoonCount + ' 个包）</span>');
+  parts.push(item('账号', s.loggedIn + ' 个号 · ' + s.pkgCount + ' 个积分包'),
+    item('今日', '<span class="' + t.cls + '">' + t.text + '</span>'),
+    item('近 7 天', '<span class="' + w.cls + '">' + w.text + '</span>'));
+  if (s.expireSoonCount) parts.push(item('7 天内到期', '<span class="down">' + fmt(s.expireSoonPoints) + '</span> 分（' + s.expireSoonCount + ' 个包）'));
   return parts.join('');
 }
 function barHtml(remaining, total) {
@@ -2484,8 +2655,8 @@ function platformCard(o) {
   const pkgs = (o.packages || []).map(pkgHtml).join('') || (o.emptyPkgs ? '<div class="empty">' + esc(o.emptyPkgs) + '</div>' : '');
   return '<div class="card' + (o.low ? ' low' : '') + '">'
     + '<div class="head"><span class="name">' + esc(o.name) + '</span><span class="sub">' + esc(o.sub || '') + '</span>' + pill + '</div>'
-    + '<div class="big">' + esc(o.remaining) + '<small>可用积分</small></div>'
-    + (o.lines || []).filter(Boolean).map((l) => '<div class="muted" style="margin-top:2px">' + l + '</div>').join('')
+    + '<div class="cbal"><div class="big">' + esc(o.remaining) + '<small>可用积分</small></div></div>'
+    + (o.lines || []).filter(Boolean).map((l) => '<div class="muted cmeta">' + l + '</div>').join('')
     + (pkgs ? '<div class="pkgs">' + pkgs + '</div>' : '')
     + (o.foot || '')
     + '</div>';
@@ -2594,6 +2765,20 @@ function minimaxHtml(m, relay){
   });
 }
 let STATE = null;
+// 积分页排序 rank：0 = 有余额，2 = 读不到，3 = 没余额 / 没登录（都沉底，同 rank 保持原顺序），4 = 没数据
+function creditPlatRank(o){
+  if (!o) return 4;
+  if (!o.ok) return /登录/.test(String(o.error || '')) ? 3 : 2;
+  if (o.quotaExceeded === true) return 3;
+  return (o.remaining != null && Number(o.remaining) > 0) ? 0 : 3;
+}
+// 账号卡 rank：0 = 有余额且反代在线，1 = 有余额但反代离线，2 = 0 分，3 = 查询出错，4 = 未登录
+function creditAccRank(a){
+  if (!a || !a.loggedIn) return 4;
+  if (a.error) return 3;
+  if (typeof a.total === 'number' && a.total > 0) return a.relayOnline === false ? 1 : 0;
+  return 2;
+}
 function paint(j){
   STATE = j;
   document.getElementById('stamp').textContent = '更新于 ' + new Date(j.at).toLocaleTimeString();
@@ -2610,7 +2795,16 @@ function paint(j){
     ? ('上次自动签到 ' + al.day + ' ' + new Date(al.at).toLocaleTimeString() + '：' + (al.text || (al.ok ? '完成' : '失败')))
     : (ac.enabled === false ? '自动签到关着' : '今天还没到点 / 还没跑过');
   document.getElementById('summary').innerHTML = summaryHtml(j.summary);
-  document.getElementById('platforms').innerHTML = [qwenworkHtml(j.qwenwork, j.qwenworkTask, j.qwenTaskRun), qoderHtml(j.qoder), minimaxHtml(j.minimax, j.minimaxRelay)].filter(Boolean).join('');
+  // 有数据的平台卡排前面，未登录 / 读不到的挪到末尾（同 rank 保持固定顺序）
+  const platSeqs = [
+    { d: j.qwenwork, html: qwenworkHtml(j.qwenwork, j.qwenworkTask, j.qwenTaskRun) },
+    { d: j.qoder, html: qoderHtml(j.qoder) },
+    { d: j.minimax, html: minimaxHtml(j.minimax, j.minimaxRelay) }
+  ].filter((x) => x.html);
+  const sortedPlats = stableSort(platSeqs, (x) => creditPlatRank(x.d));
+  const platGood = sortedPlats.filter((x) => creditPlatRank(x.d) < 2);
+  const platSunk = sortedPlats.filter((x) => creditPlatRank(x.d) >= 2);
+  document.getElementById('platforms').innerHTML = platGood.map((x) => x.html).join('');
   const lowOnes = (j.accounts || []).filter((a) => a.loggedIn && typeof a.total === 'number' && a.total < j.lowThreshold);
   const offline = (j.accounts || []).filter((a) => a.loggedIn && !a.relayOnline);
   const notes = [];
@@ -2624,10 +2818,11 @@ function paint(j){
     banner.style.display = 'block';
     banner.textContent = notes.join(' ');
   } else { banner.style.display = 'none'; }
-  const logged = (j.accounts || []).filter((a) => a.loggedIn);
-  document.getElementById('list').innerHTML = logged.length
+  const logged = stableSort((j.accounts || []).filter((a) => a.loggedIn), creditAccRank);
+  document.getElementById('list').innerHTML = (logged.length
     ? logged.map((a) => card(a, j.lowThreshold)).join('')
-    : '<div class="card muted">还没有登录的号，去「账号」页点「登录」。</div>';
+    : '<div class="card muted">还没有登录的号，去「账号」页点「登录」。</div>')
+    + platSunk.map((x) => x.html).join('');
 }
 async function postJson(url, body){
   const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}), cache: 'no-store' });
@@ -2703,7 +2898,7 @@ document.getElementById('platforms').addEventListener('click', async (ev) => {
     try {
       const j = await postJson('/plugins/buddy-credits/minimax-checkin', {});
       document.getElementById('stamp').textContent = j.ok
-        ? ('MiniMax 签到：' + (j.already ? '今天已签过' : (j.points != null ? '+' + j.points + ' 分' : '完成')))
+        ? ('MiniMax 签到：' + (j.message || (j.result === 'ALREADY_CLAIMED' ? '今天已签过' : (j.rewardCredits != null ? '+' + j.rewardCredits + ' 分' : '完成'))))
         : ('MiniMax 签到失败：' + (j.error || ''));
       await load(true);
     } catch (e) {
@@ -2861,7 +3056,7 @@ function accCard(a){
     + loginLine(a) + url
     + '<div class="muted">' + ciLine(a) + '</div>'
     + '<div class="rowbtns">'
-    + '<button data-acc-login="' + esc(a.id) + '">' + (a.hasCred ? '重新登录' : '登录') + '</button>'
+    + '<button class="btn-primary" data-acc-login="' + esc(a.id) + '">' + (a.hasCred ? '重新登录' : '登录') + '</button>'
     + '<button data-acc-checkin="' + esc(a.id) + '">签到</button>'
     + '<button data-acc-relay2="' + (on ? 'stop' : 'start') + '" data-id="' + esc(a.id) + '">' + (on ? '停止反代' : '启动反代') + '</button>'
     + '<button data-acc-log="relay" data-id="' + esc(a.id) + '">反代日志</button>'
@@ -2911,9 +3106,13 @@ function platformAccCard(p){
 }
 function paintAcc(j){
   const el = document.getElementById('accList');
-  const total = (j.accounts || []).length + ((j.platforms || []).length);
-  el.innerHTML = (j.accounts || []).map(accCard).join('')
-    + (j.platforms || []).map(platformAccCard).join('')
+  const plats = platList(j.platforms);
+  const total = (j.accounts || []).length + plats.length;
+  // ok 的排前面，未登录 / 读不到 / error 的挪到末尾（同 rank 保持原顺序）
+  const accRank = (a) => (a && a.hasCred ? ((a.checkin && a.checkin.ok) ? 0 : 1) : 3);
+  const platRank = (p) => (p && p.ok ? ((p.checkin && p.checkin.ok) ? 0 : 1) : 2);
+  el.innerHTML = stableSort(j.accounts || [], accRank).map(accCard).join('')
+    + stableSort(plats, platRank).map(platformAccCard).join('')
     + (total ? '' : '<div class="muted">还没有任何号。</div>');
   document.getElementById('accStamp').textContent = j.at ? '更新于 ' + new Date(j.at).toLocaleTimeString() : '';
 }
@@ -3062,15 +3261,36 @@ document.getElementById('viewAccounts').addEventListener('click', async (ev) => 
 function mrowHtml(m){
   const st = m.available === true ? 'ok' : (m.available === false ? 'no' : 'unk');
   const lab = st === 'ok' ? '可选' : (st === 'no' ? '不可选' : '未探测');
-  const cr = m.credits ? m.credits : (m.free ? 'x0.00' : '—');
-  const tip = [m.id, m.desc, m.reason].filter(Boolean).join(' · ');
+  const raw = String(m.credits == null ? '' : m.credits).trim();
+  const cr = /^x\s*[0-9]/i.test(raw) ? raw.replace(/\s+/g, '') : (m.free ? '免费' : '');
+  const tip = [m.name, m.id, m.desc, (raw && raw !== lab ? raw : ''), m.reason].filter(Boolean).join(' · ');
   return '<div class="mrow ' + st + '" title="' + esc(tip) + '">'
     + '<span class="mn">' + esc(m.name || m.id) + (m.badge ? ' <em>' + esc(m.badge) + '</em>' : '') + (m.modality ? ' <em>' + esc(m.modality) + '</em>' : '') + '</span>'
-    + '<span class="mx">' + esc(cr) + '</span>'
+    + '<span class="mx">' + esc(cr || '—') + '</span>'
     + '<span class="mk ' + st + '">' + lab + '</span></div>';
 }
+// 把命令行 / 上游的长报错收敛成一句人话，原文收进 <details> 里
+function mdlErrInfo(e, who){
+  const s = String(e || '').trim();
+  if (!s) return null;
+  if (/登录态/.test(s)) return { hint: '未登录', line: '', raw: s };
+  const cmd = /Command failed|index\.js|没跑到|node\.exe/i.test(s);
+  let line;
+  if (cmd) line = who + ' 模型清单读不到（命令跑了但没吐东西）';
+  else if (/解析出 0|清单是空的|没有 qwenwork/.test(s)) line = who + ' 这次没拿到模型清单（上游返回空）';
+  else if (/magpie/i.test(s)) line = who + ' 模型清单读不到（magpie 网关要开着）';
+  else if (/凭证/.test(s)) line = who + '：' + s.slice(0, 60);
+  else line = who + ' 模型清单读不到：' + (s.length > 54 ? s.slice(0, 54) + '…' : s);
+  return { hint: '清单读不到', line: line, raw: s.length > 16 ? s : '' };
+}
+function mdlErrHtml(ei){
+  if (!ei) return '';
+  return (ei.line ? '<div class="merr">' + esc(ei.line) + '</div>' : '')
+    + (ei.raw ? '<details class="mraw"><summary>看原始报错</summary><pre>' + esc(ei.raw) + '</pre></details>' : '');
+}
 function mdlCard(a){
-  const who = esc(a.nickname || (a.kind === 'intl' && a.uid ? '国际版 ' + String(a.uid).slice(0, 8) : a.label));
+  const plain = a.nickname || (a.kind === 'intl' && a.uid ? '国际版 ' + String(a.uid).slice(0, 8) : a.label);
+  const who = esc(plain);
   const kind = a.kind === 'intl' ? '' : '国内版';
   const rank = (m) => (m.available === true ? 0 : (m.available === null ? 1 : 2));
   const rows = (a.rows || []).slice().sort((x, y) => rank(x) - rank(y) || (Number(x.creditNum) || 0) - (Number(y.creditNum) || 0));
@@ -3080,27 +3300,43 @@ function mdlCard(a){
   const stat = a.kind === 'intl'
     ? ('可选 ' + okN + ' · 不可选 ' + noN + (unk ? ' · 未探测 ' + unk : ''))
     : ('可选 ' + okN + ' 个');
-  const meta = [kind, a.plan ? '订阅 ' + a.plan : '', stat, a.probedAt ? '探测于 ' + new Date(a.probedAt).toLocaleString() : ''].filter(Boolean).join(' · ');
+  const meta = [kind, a.plan ? '订阅 ' + a.plan : '', rows.length ? stat : '', a.probedAt ? '探测于 ' + new Date(a.probedAt).toLocaleString() : ''].filter(Boolean).join(' · ');
   const btn = a.kind === 'intl' ? '<button data-mdl-probe="' + esc(a.id) + '">' + (a.probedAt ? '重新探测' : '探测可用性') + '</button>' : '';
-  return '<div class="card mdl"><div class="head"><span class="name">' + who + '</span><span class="sub">' + meta + '</span>' + btn + '</div>'
-    + (a.error ? '<div class="err">' + esc(a.error) + '</div>' : '')
+  const ei = mdlErrInfo(a.error, plain);
+  return '<div class="card mdl"><div class="head"><span class="name">' + who + '</span>'
+    + (meta ? '<span class="sub">' + esc(meta) + '</span>' : '')
+    + (ei ? '<span class="mhint">' + esc(ei.hint) + '</span>' : '')
+    + btn + '</div>'
+    + mdlErrHtml(ei)
     + (rows.length ? '<div class="mlist">' + rows.map(mrowHtml).join('') + '</div>' : '<div class="empty">' + (a.loggedIn ? '这个号没有返回模型清单。' : '还没登录，去「账号」页点「登录」。') + '</div>')
     + '</div>';
 }
 function platformMdlCard(p){
-  const okN = (p.rows || []).filter((m) => m.available === true).length;
-  const meta = p.error ? p.error : ('可选 ' + okN + ' 个');
-  return '<div class="card mdl"><div class="head"><span class="name">' + esc(p.label) + '</span><span class="sub">' + esc(p.sub || '') + ' · ' + esc(meta) + '</span></div>'
-    + (p.error ? '<div class="err">' + esc(p.error) + '</div>' : '')
-    + (p.rows && p.rows.length ? '<div class="mlist">' + p.rows.map(mrowHtml).join('') + '</div>' : '<div class="empty">没有模型清单。</div>')
+  const rank = (m) => (m.available === true ? 0 : (m.available === null ? 1 : 2));
+  const rows = (p.rows || []).slice().sort((x, y) => rank(x) - rank(y) || (Number(x.creditNum) || 0) - (Number(y.creditNum) || 0));
+  const okN = rows.filter((m) => m.available === true).length;
+  const n = rows.length;
+  const meta = n ? ('可选 ' + okN + ' 个' + (n !== okN ? ' / 共 ' + n + ' 个' : '')) : '';
+  const ei = mdlErrInfo(p.error, p.label);
+  return '<div class="card mdl plat"><div class="head"><span class="name">' + esc(p.label) + '</span>'
+    + (p.sub ? '<span class="sub">' + esc(p.sub) + '</span>' : '')
+    + (meta ? '<span class="mstat">' + esc(meta) + '</span>' : '')
+    + (ei ? '<span class="mhint">' + esc(ei.hint) + '</span>' : '')
+    + '</div>'
+    + mdlErrHtml(ei)
+    + (n ? '<div class="mlist">' + rows.map(mrowHtml).join('') + '</div>' : '<div class="empty">' + (p.error ? (ei && ei.hint === '未登录' ? '还没登录，暂时没有模型清单。' : '这次没拿到模型清单。') : '没有模型清单。') + '</div>')
     + '</div>';
 }
 function paintModels(j){
   document.getElementById('mdlStamp').textContent = j.at ? '更新于 ' + new Date(j.at).toLocaleTimeString() : '';
   const list = j.accounts || [];
-  const plats = j.platforms && j.platforms.accounts ? j.platforms.accounts : [];
-  document.getElementById('mdlList').innerHTML = (list.length ? list.map(mdlCard).join('') : '<div class="card muted">还没有账号。</div>')
-    + (plats.length ? '<div class="muted" style="grid-column:1/-1;margin-top:6px">其他平台</div>' + plats.map(platformMdlCard).join('') : '');
+  // models 接口的 j.platforms 是数组（platformModels 返回 [...]），也兼容老的 { accounts: [...] } 形态
+  const plats = platList(j.platforms);
+  // 有清单 / 可选的排前面，没清单、error 的挪到末尾（同档保持原顺序）
+  const accRank = (a) => (a && a.rows && a.rows.length ? (a.error ? 1 : 0) : (a && a.error ? 2 : 1));
+  const platRank = (p) => (p && p.rows && p.rows.length ? (p.error ? 1 : 0) : (p && p.error ? 2 : 1));
+  document.getElementById('mdlList').innerHTML = (list.length ? stableSort(list, accRank).map(mdlCard).join('') : '<div class="card muted">还没有账号。</div>')
+    + (plats.length ? '<div class="usec">其他平台</div>' + stableSort(plats, platRank).map(platformMdlCard).join('') : '');
 }
 async function loadModels(force){
   try { paintModels(await postJson('/plugins/buddy-credits/models', { force: !!force })); }
@@ -3142,52 +3378,91 @@ function useCard(a){
   const labs = days.map((d) => '<span>' + esc(String(d.date || '').slice(5)) + '</span>').join('');
   const models = a.byModel || [];
   const top = Math.max(1, ...models.map((m) => Number(m.credit) || 0));
+  const rowOf = (m, dim) => '<div class="urow' + (dim ? ' z' : '') + '"><span class="un" title="' + esc(m.model) + '">' + esc(m.model) + '</span><span class="ub"><i style="width:' + Math.max(2, Math.round((Number(m.credit) || 0) / top * 100)) + '%"></i></span><span class="uv"><b>' + rnd(m.credit) + '</b> 分 · ' + m.requests + ' 次</span></div>';
+  const sorted = models.slice().sort((x, y) => ((Number(y.credit) || 0) - (Number(x.credit) || 0)) || ((Number(y.requests) || 0) - (Number(x.requests) || 0)));
+  const used = sorted.filter((m) => Number(m.credit) > 0);
+  const zero = sorted.filter((m) => !(Number(m.credit) > 0));
   const mrows = models.length
-    ? models.map((m) => '<div class="urow"><span class="un" title="' + esc(m.model) + '">' + esc(m.model) + '</span><span class="ub"><i style="width:' + Math.max(2, Math.round((Number(m.credit) || 0) / top * 100)) + '%"></i></span><span class="uv"><b>' + rnd(m.credit) + '</b> 分 · ' + m.requests + ' 次</span></div>').join('')
+    ? used.map((m) => rowOf(m, false)).join('')
+      + (zero.length ? '<details class="uzero"><summary>' + (used.length ? '还有 ' : '') + zero.length + ' 个模型 0 分</summary>' + zero.map((m) => rowOf(m, true)).join('') + '</details>' : '')
     : '<div class="empty">这 7 天没有消耗记录。</div>';
   return '<div class="card mdl"><div class="head"><span class="name">' + who + '</span><span class="sub">' + kind + '</span></div>'
-    + '<div class="big">' + fmt(a.today ? a.today.credit : 0) + '<small>今日消耗</small> · ' + ((a.today && a.today.requests) || 0) + ' 次</div>'
-    + '<div class="muted">近 7 天 ' + rnd(a.week ? a.week.credit : 0) + ' 分 · ' + ((a.week && a.week.requests) || 0) + ' 次</div>'
+    + '<div class="big">' + fmt(a.today ? a.today.credit : 0) + '<small>今日消耗</small></div>'
+    + '<div class="muted cmeta">今日 ' + ((a.today && a.today.requests) || 0) + ' 次 · 近 7 天 ' + rnd(a.week ? a.week.credit : 0) + ' 分 · ' + ((a.week && a.week.requests) || 0) + ' 次</div>'
+    + '<div class="usub">近 7 天</div>'
     + '<div class="uchart">' + bars + '</div><div class="udays">' + labs + '</div>'
-    + '<div style="margin-top:10px">' + mrows + '</div>'
-    + '<div class="muted" style="margin-top:6px">查询于 ' + (a.at ? new Date(a.at).toLocaleTimeString() : '—') + '</div></div>';
+    + '<div class="usub">按模型</div>'
+    + '<div class="ulist">' + mrows + '</div>'
+    + '<div class="muted ufoot">查询于 ' + (a.at ? new Date(a.at).toLocaleTimeString() : '—') + '</div></div>';
 }
 function platformUseCard(p){
   const head = '<div class="head"><span class="name">' + esc(p.label) + '</span><span class="sub">' + esc(p.sub || '') + '</span></div>';
-  if (!p.ok) return '<div class="card mdl">' + head + '<div class="err">' + esc(p.error || '查不到') + '</div></div>';
+  const foot = p.extra ? '<div class="muted ufoot">' + esc(p.extra || '') + '</div>' : '';
+  if (!p.ok) return '<div class="card mdl plat">' + head + '<div class="err">' + esc(p.error || '查不到') + '</div></div>';
   if (p.id === 'qoder') {
     const days = p.days || [];
     const max = Math.max(1, ...days.map((d) => Number(d.credit) || 0));
     const bars = days.map((d) => '<div class="ubar" title="' + esc(d.date) + ' · ' + rnd(d.credit) + ' 分"><i style="height:' + Math.round((Number(d.credit) || 0) / max * 44) + 'px"></i></div>').join('');
     const labs = days.map((d) => '<span>' + esc(String(d.date || '').slice(5)) + '</span>').join('');
-    return '<div class="card mdl">' + head
+    return '<div class="card mdl plat">' + head
+      + '<div class="uplt"><div class="uplt-main">'
       + '<div class="big">' + fmt(p.total != null ? p.total : 0) + '<small>累计消耗</small></div>'
-      + '<div class="muted">近 7 天合计 ' + rnd(days.reduce((s, d) => s + (Number(d.credit) || 0), 0)) + ' 分</div>'
+      + '<div class="muted cmeta">近 7 天合计 ' + rnd(days.reduce((s, d) => s + (Number(d.credit) || 0), 0)) + ' 分</div>'
+      + '</div><div class="uplt-side">'
+      + '<div class="usub">近 7 天</div>'
       + '<div class="uchart">' + bars + '</div><div class="udays">' + labs + '</div>'
-      + '<div class="muted" style="margin-top:6px">' + esc(p.extra || '') + '</div></div>';
+      + '</div></div>' + foot + '</div>';
   }
   if (p.id === 'minimax') {
     const gs = p.grants || [];
     const rows = gs.map((g) => '<div class="urow"><span class="un">' + new Date(g.grantedAt).toLocaleDateString() + ' 发放</span><span class="ub"><i style="width:' + Math.max(2, Math.round((g.remaining / Math.max(1, g.granted)) * 100)) + '%"></i></span><span class="uv"><b>' + rnd(g.remaining) + '</b> / ' + rnd(g.granted) + ' 分</span></div>').join('');
     const remaining = gs.reduce((s, g) => s + g.remaining, 0);
     const consumed = gs.reduce((s, g) => s + g.consumed, 0);
-    return '<div class="card mdl">' + head
+    return '<div class="card mdl plat">' + head
+      + '<div class="uplt"><div class="uplt-main">'
       + '<div class="big">' + fmt(remaining) + '<small>剩余积分</small></div>'
-      + '<div class="muted">已消耗 ' + rnd(consumed) + ' 分 · ' + gs.length + ' 个批次</div>'
-      + '<div style="margin-top:10px">' + (rows || '<div class="empty">账本里没有批次。</div>') + '</div>'
-      + '<div class="muted" style="margin-top:6px">' + esc(p.extra || '') + '</div></div>';
+      + '<div class="muted cmeta">已消耗 ' + rnd(consumed) + ' 分 · ' + gs.length + ' 个批次</div>'
+      + '</div><div class="uplt-side">'
+      + '<div class="usub">发放批次</div>'
+      + '<div class="ulist">' + (rows || '<div class="empty">账本里没有批次。</div>') + '</div>'
+      + '</div></div>' + foot + '</div>';
   }
-  return '<div class="card mdl">' + head
+  if (p.id === 'qwenwork') {
+    return '<div class="card mdl plat"><div class="head"><span class="name">' + esc(p.label) + '</span><span class="sub">' + esc(p.sub || '') + '</span><span class="pill">只有余额</span></div>'
+      + '<div class="uonly"><span class="ul">余额</span><span class="uv2">' + fmt(p.remaining != null ? p.remaining : 0) + ' 分</span></div>'
+      + (p.plan ? '<div class="muted cmeta">' + esc(p.plan) + '</div>' : '')
+      + foot + '</div>';
+  }
+  return '<div class="card mdl plat">' + head
     + '<div class="big">' + fmt(p.remaining != null ? p.remaining : 0) + '<small>剩余积分</small></div>'
-    + (p.plan ? '<div class="muted">' + esc(p.plan) + '</div>' : '')
-    + '<div class="muted" style="margin-top:6px">' + esc(p.extra || '') + '</div></div>';
+    + (p.plan ? '<div class="muted cmeta">' + esc(p.plan) + '</div>' : '')
+    + foot + '</div>';
 }
 function paintUsage(j){
   document.getElementById('useStamp').textContent = j.at ? '更新于 ' + new Date(j.at).toLocaleTimeString() : '';
   const list = j.accounts || [];
-  const plats = j.platforms && j.platforms.accounts ? j.platforms.accounts : [];
-  document.getElementById('useList').innerHTML = (list.length ? list.map(useCard).join('') : '<div class="card muted">还没有账号。</div>')
-    + (plats.length ? '<div class="muted" style="grid-column:1/-1;margin-top:6px">其他平台</div>' + plats.map(platformUseCard).join('') : '');
+  // usage 接口的 j.platforms 是数组（platformUsage 返回 [...]），也兼容老的 { accounts: [...] } 形态
+  const plats = platList(j.platforms);
+  // ok=false / error 的放最后，空的也照原样显示出来，不丢信息
+  const accRank = (a) => (a && a.ok ? 0 : 1);
+  const platRank = (p) => (p && p.ok ? 0 : 1);
+  const daySum = list.reduce((s, a) => s + (Number(a && a.today && a.today.credit) || 0), 0);
+  const weekSum = list.reduce((s, a) => s + (Number(a && a.week && a.week.credit) || 0), 0);
+  const models = new Set();
+  for (const a of list) for (const m of ((a && a.byModel) || [])) models.add(String(m.model));
+  const sitem = (label, value) => '<div class="sitem"><span class="sl">' + label + '</span><b class="sv">' + value + '</b></div>';
+  const sum = (list.length || plats.length)
+    ? '<div class="usum">'
+      + sitem('今日合计', rnd(daySum) + ' 分')
+      + sitem('近 7 天合计', rnd(weekSum) + ' 分')
+      + sitem('模型数', models.size + ' 个')
+      + sitem('账号', list.length + ' 个号' + (plats.length ? ' · ' + plats.length + ' 个平台' : ''))
+      + '</div>'
+    : '';
+  document.getElementById('useList').innerHTML = sum
+    + '<div class="usec">账号</div><div class="ugrid">'
+    + (list.length ? stableSort(list, accRank).map(useCard).join('') : '<div class="card muted">还没有账号。</div>') + '</div>'
+    + (plats.length ? '<div class="usec">其他平台</div><div class="ugrid plat">' + stableSort(plats, platRank).map(platformUseCard).join('') + '</div>' : '');
 }
 async function loadUsage(force){
   document.getElementById('useStamp').textContent = '查询中（要翻 7 天的账，慢一点）…';

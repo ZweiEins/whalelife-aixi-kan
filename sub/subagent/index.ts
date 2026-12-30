@@ -264,20 +264,21 @@ export async function apply(ctx: Context) {
     await pushEvent(run.id, { at: Date.now(), type: "queued_done", note: "开始执行" });
 
     const runSession = sessionCtxs.get(run.id) || undefined;
-    const effectiveTools = toolsForMode(run.tools, run.mode);
+    // 本次真正能用的工具：按模式裁掉写/命令类，再**按宿主现在真的装了什么**裁一遍。
+    // 没装「手（hands）」插件（或它没启用）时，不要因为「默认工具清单里的东西不存在」就把运行判失败——
+    // 纯问答根本用不到工具；把缺的丢掉、清单空着照样把活交给模型（模型没有工具可调，只能直接回答）。
+    const wantedTools = toolsForMode(run.tools, run.mode);
+    const installed = new Set(handsAvailable());
+    const effectiveTools = wantedTools.filter((n) => installed.has(n));
+    const missing = wantedTools.filter((n) => !installed.has(n));
     const defs = toolDefs(effectiveTools);
-    const missing = effectiveTools.filter((n) => !handsAvailable().includes(n));
     if (missing.length) {
-      const msg = `「手」插件不可用：缺少工具 ${missing.join("、")}。请先启用「手（hands）」插件，或在设置里把本次的工具清单改掉。`;
-      run.status = "failed";
-      run.error = msg;
-      run.ended = Date.now();
-      run.durationMs = run.ended - run.started;
-      await updateRun(run);
-      await pushEvent(run.id, { at: Date.now(), type: "error", note: msg });
-      slot.loopDone = runLinks(run, !slot.syncWait).catch(() => null);
-      finish(slot);
-      return;
+      const msg = `「手」插件不可用：缺少工具 ${missing.join("、")}。本次运行已按可用的工具继续（`
+        + (effectiveTools.length ? `只给 ${effectiveTools.join("、")}` : `没有工具可用，只能直接回答`)
+        + `）；要读写文件/跑命令请先启用「手（hands）」插件，或在设置里把本次的工具清单改掉。`;
+      // 只记一条提示事件，不拦运行：这次仍然会正常跑到模型。
+      run.tools = effectiveTools;
+      await pushEvent(run.id, { at: Date.now(), type: "tools_missing", note: msg, missing, usable: effectiveTools });
     }
 
     const deadline = cfg.timeoutSec > 0 ? Date.now() + cfg.timeoutSec * 1000 : 0;

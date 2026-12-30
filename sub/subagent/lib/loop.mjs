@@ -119,6 +119,9 @@ export async function runLoop({ chat, toolDefs = [], callTool, task, systemPromp
         await dumpMessages();
         return { ok: false, status: "failed", text: lastText, steps, usage, error: "模型返回了空内容" + (reply?.finish_reason ? `（finish_reason=${reply.finish_reason}）` : "") };
       }
+      // 无工具的直接答复也要记进对话历史：不然 resume 时这段只有 user（开头那条 + 这次新加的），
+      // 上一轮子代理的最终回答就丢了，续跑的模型会看到前后两条 user 挨在一起。
+      messages.push({ role: "assistant", content: text.trim() });
       await dumpMessages();
       return { ok: true, status: "completed", text: text.trim(), steps, usage, truncated };
     }
