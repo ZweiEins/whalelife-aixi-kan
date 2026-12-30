@@ -75,11 +75,33 @@
 
 | 工具 | 危险级 | 干什么 | 参数 |
 |---|---|---|---|
-| `subagent_run` | ask | 派一个子代理（同步等结果，或 `wait:false` 异步） | `task`（必填）、`label`、`model`、`max_steps`、`mode`、`tools`、`wait`、`loop`（自我迭代 loop id，跑完自动记一轮）、`wake`（跑完叫醒 WL：true/false 或分页 id） |
+| `subagent_run` | ask | 派一个子代理（同步等结果，或 `wait:false` 异步） | `task`（新开必填；续跑可空）、`label`、`model`、`max_steps`（1–120）、`mode`、`tools`、`wait`、`resume`（接着一条**已结束**运行的对话历史继续干）、`loop`（自我迭代 loop id，跑完自动记一轮）、`wake`（跑完叫醒 WL：true/false 或分页 id） |
 | `subagent_status` | safe | 看状态/结果/过程；`id` 省略列全部 + 今日花费 | `id?` |
 | `subagent_list` | safe | 列最近几次（摘要） | `limit?` |
 | `subagent_stop` | ask | 停一个（排队中的直接取消，运行中的中止） | `id` |
 | `subagent_delete` | ask | 删一条已结束记录（含轨迹） | `id` |
+
+## 续跑（resume）：接着一个已有子代理继续干
+
+同一个上下文接着干，别新开一个 —— 传 `resume=<上次的 run id>`：
+
+```js
+subagent_run({ task: "接着把剩下两个文件看完", resume: "sa-20261229-153012-ab12" })
+// task 也可以不写：subagent_run({ resume: "sa-20261229-153012-ab12" })
+```
+
+- 每条运行都会把这次跑下来的对话历史存一份 `data/runs/<id>.messages.json`（`role` / `content` / `tool_calls` / `tool_call_id`），resume 就是把它读回来当初始上下文。
+- 续跑出来是**一条新的运行**（新 id，旧的那条原样留着），结果里带 `resume: "<旧 id>"`；`subagent_status` 的单条查询里带 `resumable: true/false` 和一句 `resumeHint`。
+- **限制（都会如实报错，不会偷偷新开一条）**：
+  - 只能接**已结束**的运行（`completed` / `failed` / `max_steps` / `aborted` / `cancelled` / `timeout` / `interrupted`）。还在 `running` / `queued` 的会报「还在跑/排队，等它结束再续」。
+  - **0.1.35 之前跑的老运行没有 `.messages.json`，续不了**（报「没留下可续的对话历史」，只能新开）。
+  - **豆包后端**（`model="doubao"`）是一问一答、不带上下文，续不了。
+  - **删掉运行记录**（`subagent_delete` / 页面删除 / 「清空已完成」/ 超 `maxRuns` 被清理）会连 `.messages.json` 一起删掉，之后再也不能续它。
+- 同一个旧运行可以被续多次：每次都是独立的新 run、各自一份历史上游，**互不串上下文**，旧的 `.messages.json` 只读不改。
+- `interrupted`（插件重载 / 宿主重启）的运行只要当时落过历史，**重启后照样能续**。
+- 续跑时沿用本次的 `mode` / `tools` / `model` / `max_steps`，system 提示按本次配置重新生成（只读改成可写、允许根目录变了，提示跟着变）。
+- 对话历史超过 1 MiB 会按「保 system + 最近若干条」裁剪再写盘，中间省掉几条时会在 system 提示末尾注明；**裁剪只影响喂给模型的历史，不会改旧的运行记录**。
+- 页面上：卡片上有「续跑」按钮（只对能续的显示），点了会预填 id 并显示提示条。
 
 **怎么触发**（网页对话或 QQ 私聊里直接说，不用说工具名）：
 
@@ -98,13 +120,13 @@
 |---|---|---|
 | `defaultModel` | 空 | 默认模型配置 ID（WL 模型服务里 type=chat 且 callable 的；或 `doubao`）。留空时自动按偏好挑一个可用的反代模型（MiniMax-M3.1-Flash → 千问 deepseek-flash → WorkBuddy → 国际版 → hy4flash-free），都不在就取第一个 chat 模型；一个都没有就报错并提示去模型服务加 |
 | `fallbackModels` | `[]` | 备用模型，按序使用 |
-| `maxSteps` | 12 | 最大步数，1–50 |
+| `maxSteps` | 12 | 最大步数，**1–120**（次调用可用 `max_steps` 覆盖，同样夹在 1–120） |
 | `timeoutSec` | 300 | 总超时，10–1800 |
 | `maxOutputBytes` | 16000 | 单次工具输出截断，1000–200000（按字节） |
 | `defaultMode` | `read-only` | 只读 / `workspace-write` |
 | `allowedRoots` | `[]` | 允许根目录（空 = 跟随 hands 的 roots 提示） |
 | `maxConcurrent` | 2 | 并发上限，1–5 |
-| `maxRuns` | 50 | 保留运行记录条数（含事件文件），1–500 |
+| `maxRuns` | 50 | 保留运行记录条数（含 `.events.jsonl` 与 `.messages.json`），1–500；超了删最旧的已结束记录 |
 | `allowedTools` | 全部 5 个 | 允许子代理用的 hands 工具；只读模式会自动过滤掉写/命令类 |
 | `systemPrompt` | 空 | 自定义系统提示词（空 = 内置默认） |
 | `doubao.exePath` | `G:\Doubao\app\Doubao.exe` | 豆包可执行文件 |
@@ -130,12 +152,18 @@
 - **装了** → 子代理能用 `hands_list / hands_read / hands_write / hands_run / hands_node`。
 - **没装 / 没启用** → `subagent_run` 如实报「「手」插件不可用：缺少工具 hands_list…」，不会退回内置的文件/pwsh。
 
-hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组件**：
+hands 是**别人（管理员）的社区插件**，**不是本插件写的、不是 WhaleLife 官方组件、也不包含在本插件包里**：
 
-- 名称：手（hands） v0.2.9+（最新 Release v0.2.10）
+- 名称：手（hands）——**我们实测用的版本是 v0.2.12**（当前最新，2026-12-30 本机升到它；之前测的是 v0.2.9）
 - 作者：SSSSmallSlimeSmile
 - 仓库：<https://github.com/SSSSmallSlimeSmile/whalelife-plugin-hands>
-- 本机装的是 v0.2.9：<https://github.com/SSSSmallSlimeSmile/whalelife-plugin-hands/releases/tag/v0.2.9>
+- 许可：AGPL-3.0-only（与本插件一致）
+- **要用子代理读写文件/跑命令，得自己装 hands**：它目前还没有被社区商店收录，只能去作者仓库的 Releases 下包（或把源码放到 `<宿主目录>/plugins/hands/`）再在「插件管理」里启用。
+- 装好之后装的是 `<宿主目录>/plugins/hands/`（**独立顶层插件**，ID 就是 `hands`，不是 `buddy-credits` 的子插件）。子代理按 `ctx.tools.list()` 运行时探测它，不硬依赖、不改它一行代码。
+- **为什么不打包带它**（按 WhaleLife 官方打包/安装机制核过，别硬塞）：
+  - 商店发行包（`tools/build-community-package.mjs`）只认根目录的 `plugin.yaml` + `index.ts` 和 `sub/<子插件 ID>/`；`bundledPluginIds` 也只能写「包内子插件」（官方安装器 `community-install-receipts.ts` 会校验 `bundledPluginIds` 必须以本插件 id + "/" 开头），**没有「包里附一个别的顶层插件」这种机制**。
+  - 把 hands 挪成 `sub/hands` 会变成 `buddy-credits/hands`：插件 ID 变了、它自己的页面路由 `/plugins/hands/` 和 `plugins/hands/data/` 都按顶层位置写死（改它代码 = 改别人的插件，审核也不认）。
+  - 所以：**hands 不进本插件的发行包，也不改它**。要用子代理读写文件/跑命令就先自己装 hands（见上）。
 
 ## 豆包桌面端后端（CDP）
 
@@ -150,6 +178,12 @@ hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组�
 - **0.1.29**：修页面抖动 —— 1.8 秒轮询的 `paint()` 原来无条件重写 `#stats` / `#cards` / `#db-stats` 的 `innerHTML`，数据没变也重建全部节点。现在三处都先比渲染签名，没变就一个 DOM 都不碰；卡片区真变了才更新，并复用没变的卡片节点。`selftest.mjs` 加了 2 条回归（内联脚本语法 + 无变化不重写 DOM），共 23 项。
 - **0.1.28**：撤回 0.1.26 那种「往 WL 宿主 `core/ui/` 注入面板脚本」的做法（改宿主 = 审核不过，也不该依赖控制台内部 DOM）。现在只用插件 API 允许的入口：侧栏「子代理」（`navigation: true`）、本页深链 `?run=<id>`、以及主对话气泡里的 Markdown 链接。
 - **0.1.27**：豆包生图后，子代理会把图床图片下载到 `data/images/` 并在结果末尾附 `[[img:<本地路径>]]`，这样 WL 聊天里能直接显示这张图（豆包本身只给资源 ID / 图床 URL，不给本地文件）。实现要点：发之前先记下页面上已有的 https 图 URL 集合，回复结束后再等新图挂上（豆包「文字先出、图后到」，实测差约 1 秒，最多等 6 秒）。
+- **0.1.35**：续跑（`resume`）+ 步数上限放到 120 + 一轮边界与清理的修补：
+  - **`subagent_run` 加 `resume`**：填一条已结束运行的 id，把那次留下的对话历史（`data/runs/<id>.messages.json`）接回来接着干，同一个上下文、不是新开。`task` 可以不写或只写这次新加的话。指到不存在 / 还在跑 / 排队中 / 豆包后端 / 没留下历史的老运行，一律如实报错（不偷偷新开）。
+  - **步数上限 50 → 120**：`lib/config.mjs` 的 `MAX_STEPS`（归一化与校验）、`index.ts` 的 `Math.min`、页面 `max="120"` 三处统一引用同一个常量；页面提示「1–120」。
+  - **补的边界**：`resume` 校验抽成一份共用（工具入口 + 页面 `/run` 都走它，页面此前不能续跑）；`subagent_status` 单条带 `resumable` 与 `resumeHint`，列表里 `resumable` 真正去查 `.messages.json`（此前只看状态，会骗人）；`maxRuns` 此前**根本没人调 `prune`**（磁盘只涨不降）——现在每跑完一条清一次；启动时清掉没有 `.json` 记录的孤儿 `.messages.json` / `.events.jsonl`；对话历史超过 1 MiB 按「保 system + 最近若干条」裁剪再落盘（不剪会一条 120 步的运行写到十几 MB，每步整份重写）；续跑时 system 提示按**本次**的 mode/roots 重新生成（原来沿用旧的，把只读改成可写它还当自己只读）。
+  - **页面**：卡片加「续跑」按钮（只对能续的显示）与「续 → 旧 id」标记；运行表单加续跑提示条（可取消）；接入说明补 resume 用法与限制、步数 1–120、群聊长活提示。
+  - **README**：新增「续跑（resume）」一节；hands 说明改为「管理员/作者的社区插件、我们实测 0.2.12、要用自己装、不在本包内」；已知限制补 resume 边界与群聊卡死教训（群聊只聊天，长活挪私聊/开子代理）。
 - **0.1.34**：把豆包画图怎么调写进 `subagent_run` 的工具说明和 README——让豆包画图用 `subagent_run(model="doubao")`，不是 `draw(backend="doubao")`（draw 没有豆包后端）。
 - **0.1.33**：豆包出的图 **自动进 WL 图库**，QQ（私聊/群聊）就能发了。走的是对方插件**公开**的服务，不改宿主、不改 qq/gallery 源码：
   - 子插件 manifest 加 `optionalDepends: [gallery, qq]`，用 `ctx.optional('gallery')` / `ctx.optional('qq')` 接。**没装图库或 QQ 时照常跑**，只是没有这个能力；`/state` 的 `imageOut.gallery` / `imageOut.qq` / `imageOut.groupTool` 能看到当前有没有接上。
@@ -162,9 +196,11 @@ hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组�
 
 ## 运行记录与过程轨迹
 
-- `data/runs/<id>.json`：一次运行（状态、模型、步数、耗时、token、任务摘要、最终文本/错误）。
+- `data/runs/<id>.json`：一次运行（状态、模型、步数、耗时、token、任务摘要、最终文本/错误；续跑过的带 `resume`）。
 - `data/runs/<id>.events.jsonl`：过程轨迹（每步模型文字摘要、工具名、参数摘要、结果摘要、耗时、token）。
-- 保留 `maxRuns` 条（默认 50），超了删最旧的**已结束**记录；运行中/排队中不动。删除只动 `data/runs` 下对应的两个文件。
+- `data/runs/<id>.messages.json`：这次跑下来的对话历史（resume 续跑要用；**含工具结果正文的截断版**，所以注意别把它当公开文件分享）。1 MiB 上限，超了按「保 system + 最近若干条」裁剪。
+- 保留 `maxRuns` 条（默认 50），**每次跑完自动清**一次：超了删最旧的**已结束**记录（含它的 `.events.jsonl` 和 `.messages.json`），运行中/排队中不动。删除只动 `data/runs` 下这三个文件。
+- 插件启动时顺手清「只有 `.messages.json` / `.events.jsonl`、没有 `.json` 记录」的孤儿文件（上次写盘半路挂掉留下的，列表里看不见也删不掉）。
 - 过程里可能含敏感内容：只存**摘要**（模型文字 240 字、参数 200 字、结果 400 字、单步输出按 `maxOutputBytes` 截断），不写完整正文。
 - 页面「子代理」卡片区：每个运行一张卡，显示 label/任务摘要、状态徽章、模型、步数进度、耗时、token；展开看过程轨迹（1.4 秒轮询增量拉取，运行中自动刷新，结束停）。
 - **从对话里点进来（像 DSH 那样）**：`subagent_run` / `subagent_status` 的返回值里带 `link` 和 `hint`（一行 Markdown 链接）。主对话把它贴进回答后，WL 的聊天气泡会把它渲染成可点链接（`rich.js` 支持 Markdown 链接）；点开就是这项运行的过程页（`?run=<id>` 自动展开那一条并滚过去），页面右上角有「← 回到对话」回到 WL 的「对话」页。
@@ -175,10 +211,12 @@ hands 是社区插件，**不是本插件写的、也不是 WhaleLife 官方组�
 ## 已知限制
 
 - 独立上下文：不带人格、不带记忆；每步都会把任务与工具结果发给所选模型。
-- 到步数上限 / 总超时 / 连续 3 次完全相同的工具调用（判定没进展）会中止并说明。
+- 到步数上限（默认 12，可设到 120）/ 总超时 / 连续 3 次完全相同的工具调用（判定没进展）会中止并说明。**放开步数只是别让它走到一半被喊停；它自己不肯收口照样慢**——派活尽量让它一次看完就收，别反复摸同一个文件。
 - 豆包后端是一问一答，不带工具；豆包的窗口后台/最小化能跑。
-- 重载插件或重启宿主时，上次没跑完的 `running` / `queued` 会被标成 `interrupted`（不会自动续跑）。
+- 重载插件或重启宿主时，上次没跑完的 `running` / `queued` 会被标成 `interrupted`（不会自动续跑；但**只要它当时落过对话历史，重启后可以用 `resume` 接着干**）。
 - 豆包桌面端没开或没带调试端口时，豆包相关功能会给出明确错误提示。
+- **续跑（resume）的限制**：只能接已结束的运行；**0.1.35 之前跑的老运行没有 `.messages.json`，续不了**（只能新开）；豆包后端续不了；删掉运行记录后就再也续不了。
+- **群聊里别派长活**：群聊会话的上下文会越堆越大（实测有堆到 32 万多 token、模型吐不出来，还反复调工具不退出的卡死），而且子代理跑完不会自动回群。**群聊只用来聊天；长活挪私聊，或主会话开（异步）子代理，跑完再回群说一句。**
 
 ## 离线自测
 

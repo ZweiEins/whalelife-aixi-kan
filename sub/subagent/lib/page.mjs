@@ -90,10 +90,11 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <div style="flex:2 1 260px"><label class="f" for="q-model">模型</label><select id="q-model"></select></div>
       <div style="flex:0 0 auto;align-self:flex-end"><button id="q-model-ok" type="button" title="确认当前选的模型，并把它存成默认模型（以后新开的运行就用它）">确认</button></div>
       <div style="flex:1 1 130px"><label class="f" for="q-mode">模式</label><select id="q-mode"><option value="read-only">只读</option><option value="workspace-write">可写（workspace-write）</option></select></div>
-      <div style="flex:0 1 110px"><label class="f" for="q-steps">步数</label><input id="q-steps" type="number" min="1" max="50" value="12"></div>
+      <div style="flex:0 1 110px"><label class="f" for="q-steps">步数</label><input id="q-steps" type="number" min="1" max="120" value="12"></div>
       <div style="flex:0 0 auto;align-self:flex-end"><button id="q-go" class="primary">运行</button></div>
     </div>
     <div id="q-model-note" class="tip" style="margin:2px 0 0"></div>
+    <div id="q-resume" class="tip" hidden style="margin:4px 0 0"></div>
     <p class="tip" style="margin:4px 0 0">这里的模型来自 WhaleLife 的「模型服务」配置；没有想要的模型，去 WL 的模型服务里添加 provider 和对话模型（或让你的 AI 帮你调 <code>/api/model-config</code> 加），加好后再回这里选。<a class="linkbtn" data-wl-hash="models" href="/#models" target="_top"><b>打开模型服务 →</b></a></p>
     <label class="f" for="q-task">任务说明</label>
     <textarea id="q-task" placeholder="例如：读 E:\\whalelife-main\\README.md，用三句话总结"></textarea>
@@ -135,7 +136,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
   </fieldset>
   <fieldset><legend>运行参数</legend>
     <div class="row">
-      <div><label class="f" for="s-steps">最大步数（1–50）</label><input id="s-steps" type="number" min="1" max="50"></div>
+      <div><label class="f" for="s-steps">最大步数（1–120）</label><input id="s-steps" type="number" min="1" max="120"></div>
       <div><label class="f" for="s-timeout">超时（秒，10–1800）</label><input id="s-timeout" type="number" min="10" max="1800"></div>
       <div><label class="f" for="s-out">输出截断（字节，1000–200000）</label><input id="s-out" type="number" min="1000" max="200000"></div>
       <div><label class="f" for="s-mode">默认模式</label><select id="s-mode"><option value="read-only">只读</option><option value="workspace-write">可写（workspace-write）</option></select></div>
@@ -188,9 +189,11 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <li>「用 MiniMax 子代理把 README 里关于反代的段落整理成清单，只读就行」</li>
       <li>「开两个子代理：A 读 A 文件总结，B 读 B 文件总结，都只读」</li>
       <li>「异步开个子代理去审这个文件，跑完我再问你」</li>
+      <li>「接着刚才那个子代理，把剩下两个文件也看完」（= <code>resume=&lt;上次的 run id&gt;</code>，同一上下文）</li>
     </ul>
     <p>也可以直接提工具名：<code>subagent_run</code>（派活）、<code>subagent_status</code>（看状态/结果）、<code>subagent_list</code>（列最近）、<code>subagent_stop</code>（停）、<code>subagent_delete</code>（删记录）。</p>
-    <p><b>参数</b>：<code>task</code>（必填）、<code>label</code>、<code>model</code>、<code>max_steps</code>、<code>mode</code>（<code>read-only</code> 默认 / <code>workspace-write</code>）、<code>tools</code>（覆盖本次工具集）、<code>wait</code>（<code>false</code> 立刻返回 id）、<code>loop</code>（自我迭代 loop id，跑完自动记一轮）、<code>wake</code>（跑完叫醒 WL，true/false 或分页 id）。</p>
+    <p><b>参数</b>：<code>task</code>（新开时必填；续跑时可以不写）、<code>label</code>、<code>model</code>、<code>max_steps</code>（1–120）、<code>mode</code>（<code>read-only</code> 默认 / <code>workspace-write</code>）、<code>tools</code>（覆盖本次工具集）、<code>wait</code>（<code>false</code> 立刻返回 id）、<code>resume</code>（填一条<b>已结束</b>运行的 id，接着它的对话历史继续干）、<code>loop</code>（自我迭代 loop id，跑完自动记一轮）、<code>wake</code>（跑完叫醒 WL，true/false 或分页 id）。</p>
+    <p><b>续跑（resume）</b>：<code>subagent_run({ task: "接着把剩下两个文件看完", resume: "sa-20261229-153012-ab12" })</code>——同一个上下文接着干，不是新开一个。几点边界：① 只能接<b>已结束</b>的运行（完成 / 失败 / 超步数 / 取消 / 超时 / 中断）；正在跑或排队中的会报错，等它结束再续。② <b>0.1.35 之前跑的老运行没留对话历史，续不了</b>，只能新开。③ 豆包后端一问一答，续不了。④ <code>task</code> 可以不写（接着上次的往下走），也可以只写这次新加的话。⑤ 续跑出来是一条<b>新的运行</b>（新 id，旧的那条原样留着），结果里带 <code>resume: "&lt;旧 id&gt;"</code>；同一条旧运行可以被续多次，各自独立，不会互相串上下文。⑥ 重启后 <code>interrupted</code> 的运行只要当时落过历史，照样能续。页面上直接点卡片上的「续跑」也行（会预填这个 id）。</p>
   </fieldset>
   <fieldset><legend>权限</legend>
     <ul>
@@ -219,9 +222,11 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
   <fieldset><legend>已知限制</legend>
     <ul>
       <li>独立上下文：不带人格、不带记忆；每步都会把任务与工具结果发给所选模型。</li>
-      <li>到步数上限（默认 12）/ 总超时（默认 300 秒）会中止并说明；连续 3 次完全相同的工具调用判定为没有进展。</li>
+      <li>到步数上限（默认 12，可设到 120）/ 总超时（默认 300 秒）会中止并说明；连续 3 次完全相同的工具调用判定为没有进展。</li>
       <li>工具输出截断（默认 16000 字节）；过程轨迹只留摘要，不保存完整正文。</li>
       <li>豆包后端是一问一答，不带工具。</li>
+      <li><b>续跑（resume）有限制</b>：只能接已结束的运行；<b>0.1.35 之前的老运行没有对话历史，续不了</b>（只能新开）；豆包后端续不了；删掉运行记录（含它的 <code>.messages.json</code>）之后就再也续不了。</li>
+      <li><b>群聊里别派长活</b>：群聊会话本身上下文会越堆越大（实测有堆到 32 万多 token、模型吐不出来，还反复调工具不退出的卡死），而且群聊里子代理的进展不会自动回群。<b>群聊只用来聊天；长活挪私聊，或让主会话开（异步）子代理，跑完再回群说一句</b>。</li>
     </ul>
   </fieldset>
   <fieldset><legend>免责声明</legend>
@@ -320,11 +325,14 @@ function cardHtml(r) {
   if (r.status === "running" || r.status === "queued") acts.push('<button data-stop="' + esc(r.id) + '">停止</button>');
   else {
     acts.push('<button data-open="' + esc(r.id) + '">看过程</button>');
+    // 能续跑的才给「续跑」：服务端 resumable = 已结束 & 不是豆包 & 真的留下了 .messages.json
+    if (r.resumable) acts.push('<button data-resume="' + esc(r.id) + '" title="接着这次的上下文再派一个（同一个代理接着聊，不是新开）">续跑</button>');
     acts.push('<button data-del="' + esc(r.id) + '">删除</button>');
   }
+  const fromHtml = r.resume ? ' · <span title="接着 ' + esc(r.resume) + ' 的上下文跑的">续 ' + esc(String(r.resume).slice(-6)) + '</span>' : '';
   return '<div class="card' + (SELECTED === r.id ? " on" : "") + '" data-card="' + esc(r.id) + '">'
     + '<div class="t"><span class="badge st-' + esc(r.status) + '">' + esc(ST[r.status] || r.status) + '</span>' + esc(t) + '</div>'
-    + '<div class="m">' + esc(r.model || "") + ' · ' + esc(prog) + ' · ' + durHtml + (tok ? " · " + esc(tok) : "") + (r.mode === "workspace-write" ? " · 可写" : " · 只读") + '</div>'
+    + '<div class="m">' + esc(r.model || "") + ' · ' + esc(prog) + ' · ' + durHtml + (tok ? " · " + esc(tok) : "") + (r.mode === "workspace-write" ? " · 可写" : " · 只读") + fromHtml + '</div>'
     + '<div class="acts">' + acts.join("") + '</div></div>';
 }
 // 1.8 秒轮询每次都会 paint()。原来 renderCards() 无条件重写 cards.innerHTML，
@@ -484,16 +492,35 @@ function showDeepBanner() {
   el.hidden = false;
   el.innerHTML = '正在看 <b>' + esc(DEEP_RUN) + '</b> 的过程（从对话点过来的）。<a class=\"linkbtn\" href=\"' + WL_HOME + '#chat\" target=\"_top\">← 回到对话</a>';
 }
+// 续跑：点卡片上的（续跑）→ 把 id 记下来，页面顶上的提示条说明「这次是接着谁跑」，再点运行即提交。
+let RESUME_FROM = "";
+function showResumeBanner() {
+  const el = $("q-resume");
+  if (!el) return;
+  if (!RESUME_FROM) { el.hidden = true; el.innerHTML = ""; return; }
+  el.hidden = false;
+  el.innerHTML = '接着 <b>' + esc(RESUME_FROM) + '</b> 的对话历史跑（同一个代理接着聊；任务说明可以留空，也可以只写这次要接着做的话）'
+    + ' <button type="button" id="q-resume-clear">取消续跑</button>';
+  const btn = $("q-resume-clear");
+  if (btn) btn.onclick = () => { RESUME_FROM = ""; showResumeBanner(); };
+}
 $("q-go").onclick = async () => {
   const task = $("q-task").value.trim();
-  if (!task) { $("q-msg").textContent = "先写任务说明"; return; }
-  const body = { task, model: $("q-model").value, mode: $("q-mode").value, max_steps: Number($("q-steps").value) || undefined };
+  // 续跑时任务可以空（接着上次那段往下走）；新开一条必须写
+  if (!task && !RESUME_FROM) { $("q-msg").textContent = "先写任务说明"; return; }
+  const body = {
+    task, model: $("q-model").value, mode: $("q-mode").value,
+    max_steps: Number($("q-steps").value) || undefined,
+    ...(RESUME_FROM ? { resume: RESUME_FROM } : {}),
+  };
   $("q-go").disabled = true;
   $("q-msg").textContent = "已提交…";
   try {
     const j = await post("/run", body);
     if (!j.ok) { $("q-msg").textContent = "失败：" + (j.error || "未知"); return; }
-    $("q-msg").textContent = "运行 " + j.id + "（" + j.model + "）";
+    $("q-msg").textContent = "运行 " + j.id + "（" + j.model + "）" + (j.resume ? "，接着 " + j.resume : "");
+    RESUME_FROM = "";
+    showResumeBanner();
     SELECTED = j.id;
     await load();
     $("q-proc").hidden = false;
@@ -511,9 +538,17 @@ $("filters").onclick = (ev) => {
 $("cards").onclick = async (ev) => {
   const stop = ev.target.closest("button[data-stop]");
   if (stop) { stop.disabled = true; await post("/stop", { id: stop.dataset.stop }).catch(() => {}); await load(); return; }
+  const res = ev.target.closest("button[data-resume]");
+  if (res) {
+    RESUME_FROM = res.dataset.resume;
+    showResumeBanner();
+    $("q-task").focus();
+    $("q-task").placeholder = "接着这次继续做点什么（可以留空，直接再点运行）";
+    return;
+  }
   const del = ev.target.closest("button[data-del]");
   if (del) {
-    if (!confirm("删掉这条运行记录（含过程轨迹）？")) return;
+    if (!confirm("删掉这条运行记录（含过程轨迹与对话历史，删了就不能再续跑它）？")) return;
     del.disabled = true; await post("/delete", { id: del.dataset.del }).catch(() => {}); if (SELECTED === del.dataset.del) SELECTED = null; await load(); return;
   }
   const open = ev.target.closest("button[data-open]");

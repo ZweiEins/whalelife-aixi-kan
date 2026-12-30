@@ -31,17 +31,43 @@ function usageOf(reply) {
  * @param {AbortSignal} [p.signal]
  */
 export async function runLoop({ chat, toolDefs = [], callTool, task, systemPrompt, model, maxSteps = 12,
-  maxOutputBytes = 16000, deadline = 0, signal, onEvent = () => {}, maxIdenticalCalls = 3 }) {
+  maxOutputBytes = 16000, deadline = 0, signal, onEvent = () => {}, maxIdenticalCalls = 3,
+  messages: initialMessages = null, onMessages = null }) {
   const t0 = Date.now();
   const left = () => (deadline ? Math.max(0, deadline - Date.now()) : Infinity);
   const emit = (ev) => { try { onEvent({ at: Date.now(), ...ev }); } catch { /* 回调失败不影响主流程 */ } };
   const usage = { prompt: 0, completion: 0, total: 0, cached: 0 };
-  const messages = [
-    { role: "system", content: systemPrompt },
-    { role: "user", content: task },
-  ];
-  emit({ type: "start", model, steps: maxSteps, tools: toolDefs.map((t) => t.function?.name).filter(Boolean) });
-
+  const resuming = Array.isArray(initialMessages) && initialMessages.length > 0;
+  /** 对话开头永远是本次现算的 system 提示：
+   *  续跑时会沿用上次那条 system 的位置（保持它在最前面），但内容换成这次的——
+   *  模式从只读改成 workspace-write、允许根目录变了，提示里必须跟着变，否则模型还以为自己只读。 */
+  const withSystem = (list) => {
+    const rest = [];
+    for (const m of list) {
+      if (m && m.role === "system") continue;   // 旧 system 一律丢掉，用下面这条
+      rest.push({ ...m });
+    }
+    return [{ role: "system", content: systemPrompt }, ...rest];
+  };
+  const messages = resuming
+    ? withSystem(initialMessages)
+    : [{ role: "system", content: systemPrompt }, { role: "user", content: task }];
+  if (resuming) {
+    // 续跑时这次说的一句新话，接在旧对话后面当新的 user 消息；task 空就只接着上次的往下走
+    if (String(task || "").trim()) messages.push({ role: "user", content: task });
+    // task 空、而旧对话结尾是 assistant 的话，直接拿 assistant 结尾去调模型有的服务端会拒；
+    // 补一句「接着干」当 user 提示（不改变语义，只是给模型一个可以接着说的入口）。
+    const last = messages[messages.length - 1];
+    if (!String(task || "").trim() && (!last || last.role === "assistant")) {
+      messages.push({ role: "user", content: "（接着上次的活：请基于上面的上下文继续完成，或确认已经做完了。）" });
+    }
+  }
+  /** 把当前这段对话交回宿主落盘（续跑要用）。存失败不影响主流程。 */
+  const dumpMessages = async () => { try { if (onMessages) await onMessages(messages); } catch { /* 存历史失败不影响这一步 */ } };
+  emit({
+    type: "start", model, steps: maxSteps, tools: toolDefs.map((t) => t.function?.name).filter(Boolean),
+    ...(resuming ? { resumed: initialMessages.length } : {}),
+  });
   let steps = 0;
   let lastText = "";
   let truncated = false;
@@ -67,6 +93,7 @@ export async function runLoop({ chat, toolDefs = [], callTool, task, systemPromp
     } catch (error) {
       const message = String(error?.message ?? error);
       emit({ type: "step_error", step: stepNo, ms: Date.now() - stepT0, error: message.slice(0, 300) });
+      await dumpMessages();
       return { ok: false, status: "failed", text: lastText, steps, usage, error: "模型调用失败：" + message };
     }
     if (signal?.aborted) return { ok: false, status: "cancelled", text: lastText, steps, usage, error: "已取消" };
@@ -89,8 +116,10 @@ export async function runLoop({ chat, toolDefs = [], callTool, task, systemPromp
 
     if (!calls.length) {
       if (!text.trim()) {
+        await dumpMessages();
         return { ok: false, status: "failed", text: lastText, steps, usage, error: "模型返回了空内容" + (reply?.finish_reason ? `（finish_reason=${reply.finish_reason}）` : "") };
       }
+      await dumpMessages();
       return { ok: true, status: "completed", text: text.trim(), steps, usage, truncated };
     }
 
@@ -150,6 +179,8 @@ export async function runLoop({ chat, toolDefs = [], callTool, task, systemPromp
         content: (outcome?.ok ? "" : "工具报错：") + content,
       });
     }
+
+    await dumpMessages();
 
     if (identical >= maxIdenticalCalls) {
       emit({ type: "abort", reason: "repeated_calls", signature: summarize(lastSignature, 120) });

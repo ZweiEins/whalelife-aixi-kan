@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { renderRunnerPage } from "./lib/page.mjs";
-import { normalizeConfig, validateConfigInput } from "./lib/config.mjs";
+import { normalizeConfig, validateConfigInput, MAX_STEPS } from "./lib/config.mjs";
 import { RunStore, newRunId, validRunId, summarize, truncateBytes } from "./lib/store.mjs";
 import { runLoop, buildSystemPrompt } from "./lib/loop.mjs";
 import { doubaoStatus, doubaoAsk, doubaoCheckin, doubaoCheckinStatus, launchDoubao } from "./lib/doubao.mjs";
@@ -75,6 +75,8 @@ type Run = {
   tools: string[];
   truncated?: boolean;
   origin?: string;
+  /** 续跑：从哪条已有运行接上的（subagent_run 传 resume=<id>）。 */
+  resume?: string;
   /** 记到哪个自我迭代循环（selfcare/loop 的 loop id）。 */
   loop?: string;
   /** 跑完要不要叫醒 WL：undefined 听设置 wakeOnDone，true/false 是这次显式说的。 */
@@ -87,7 +89,7 @@ type Run = {
   sendHint?: string;
 };
 
-type Live = { run: Run; controller: AbortController; queue: (() => void)[]; loopDone?: Promise<any>; syncWait?: boolean };
+type Live = { run: Run; controller: AbortController; queue: (() => void)[]; loopDone?: Promise<any>; syncWait?: boolean; resumeMessages?: any[] };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -118,9 +120,12 @@ export async function apply(ctx: Context) {
   await reload();
   await mkdir(RUNS_DIR, { recursive: true });
 
-  // 上次没跑完的记录：进程已经没了，如实标成 interrupted
+  // 上次没跑完的记录：进程已经没了，如实标成 interrupted（它们留下的 .messages.json 还在，所以重启后仍能 resume）
   const interrupted = await store.markInterrupted().catch(() => [] as string[]);
   if (interrupted.length) logger.warn("子代理：把上次中断的运行标成 interrupted", { ids: interrupted });
+  // 没有 .json 只有孤儿 .messages.json / .events.jsonl 的（上次写盘半路挂掉留下的）清掉，不然看不见也删不掉
+  const orphans = await store.sweepOrphans(interrupted).catch(() => [] as string[]);
+  if (orphans.length) logger.warn("子代理：清掉没有运行记录的孤儿文件", { ids: orphans });
 
   // ── 模型 ────────────────────────────────────────────
   const chatModels = () => {
@@ -345,6 +350,8 @@ export async function apply(ctx: Context) {
             deadline,
             signal: controller.signal,
             onEvent: (ev: any) => { void pushEvent(run.id, ev); },
+            messages: slot.resumeMessages || null,
+            onMessages: async (msgs: any[]) => { await store.saveMessages(run.id, msgs); },
             callTool: async (name: string, args: any) => {
               // 只读模式兜底：模型就算自己编出写工具也不执行
               if (run.mode !== "workspace-write" && WRITE_TOOLS.includes(name)) {
@@ -391,6 +398,15 @@ export async function apply(ctx: Context) {
         return null;
       });
       finish(slot);
+      // 保留上限：跑完顺手清一次，只删最旧的已结束记录（含 .events.jsonl 与 .messages.json）。
+      // finish() 之后再清，保证正在跑/排队的不会被碰到。失败只记日志。
+      try {
+        const liveIds = [...live.keys()];
+        const pruned = await store.prune(cfg.maxRuns, liveIds);
+        if (pruned.length) logger.info("子代理：清掉超出保留上限的旧记录", { maxRuns: cfg.maxRuns, removed: pruned.length, ids: pruned.slice(0, 10) });
+      } catch (e: any) {
+        logger.warn("子代理：清理旧运行记录失败（不影响运行结果）", { error: String(e?.message ?? e) });
+      }
     }
   };
 
@@ -403,9 +419,10 @@ export async function apply(ctx: Context) {
   };
 
   // ── 新建运行（可能直接跑，也可能排队）───────────────
-  const createRun = (args: any, origin = "", session?: any) => {
+  const createRun = (args: any, origin = "", session?: any, resumeMessages?: any[] | null, resumeFrom?: string) => {
     const task = String(args?.task ?? args?.text ?? args?.prompt ?? "").trim();
-    if (!task) return { error: "task 不能为空" };
+    // 续跑：task 可以不给（接着上次那段对话往下走）；新开则必填
+    if (!task && !(Array.isArray(resumeMessages) && resumeMessages.length)) return { error: "task 不能为空" };
     if (task.length > 20000) return { error: "task 太长了（上限 20000 字）" };
     const pick = resolveModel(args?.model);
     if (!pick.ok) return { error: pick.error };
@@ -414,7 +431,7 @@ export async function apply(ctx: Context) {
     const tools = Array.isArray(args?.tools) && args.tools.length
       ? [...new Set(args.tools.map(String).filter((t: string) => cfg.allowedTools.includes(t) || ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node"].includes(t)))]
       : [...cfg.allowedTools];
-    const maxSteps = Number.isFinite(Number(args?.max_steps)) ? Math.min(50, Math.max(1, Math.trunc(Number(args.max_steps)))) : cfg.maxSteps;
+    const maxSteps = Number.isFinite(Number(args?.max_steps)) ? Math.min(MAX_STEPS, Math.max(1, Math.trunc(Number(args.max_steps)))) : cfg.maxSteps;
     const run: Run = {
       id,
       label: String(args?.label ?? "").trim().slice(0, 60),
@@ -432,8 +449,10 @@ export async function apply(ctx: Context) {
       origin: origin || undefined,
       loop: String(args?.loop ?? "").trim().slice(0, 80) || undefined,
       wake: args?.wake === undefined ? undefined : (typeof args.wake === "string" ? args.wake.trim().slice(0, 64) : args.wake === true),
+      ...(resumeFrom ? { resume: resumeFrom } : {}),
     };
     const slot: Live = { run, controller: new AbortController(), queue: [] };
+    if (Array.isArray(resumeMessages) && resumeMessages.length) slot.resumeMessages = resumeMessages.map((m) => ({ ...m }));
     live.set(id, slot);
     if (session?.permission) sessionPerms.set(id, String(session.permission));
     if (session) sessionCtxs.set(id, { channel: session.channel, peer: session.peer, id: session.id, account: session.account });
@@ -441,12 +460,41 @@ export async function apply(ctx: Context) {
     return { slot, run, pick };
   };
 
+  /** 续跑前置检查：给 resume=<某条运行 id>，把它留下的对话历史读回来。
+   *  校验都在这里做（工具和小圆页面两条入口共用同一套），任何一条不满足都如实报错、绝不偷偷新开一条：
+   *   - 没这条运行 → 报「没有这条运行可续」
+   *   - 它还在跑/排队 → 报「等它结束再续」
+   *   - 它是豆包后端（一问一答，不带上下文）→ 报「续不了」
+   *   - 它是老版本跑的、没留 .messages.json → 报「只能新开一条」
+   *  同一条旧运行可以被续多次（每次都是一个新 id 的新 run），但**不会**互相干扰：
+   *  历史是读进内存副本（每个 run 一份），各自写各自的 <新 id>.messages.json，旧的 <id>.messages.json 只读不改。 */
+  const resolveResume = async (args: any): Promise<{ ok: true; messages: any[] | null; from: string } | { ok: false; error: string }> => {
+    const resumeId = String(args?.resume ?? "").trim();
+    if (!resumeId) return { ok: true, messages: null, from: "" };
+    if (!validRunId(resumeId)) return { ok: false, error: "要续跑的那条运行 ID 无效：" + resumeId };
+    const all = await listAll();
+    const old = all.find((r) => r.id === resumeId);
+    if (!old) return { ok: false, error: "没有这条运行可续：" + resumeId };
+    if (old.status === "running" || old.status === "queued") return { ok: false, error: `运行 ${resumeId} 还在跑/排队（${old.status === "running" ? "运行中" : "排队中"}），等它结束再续` };
+    if (old.backend === "doubao") return { ok: false, error: `运行 ${resumeId} 是豆包后端（一问一答、不带上下文），续不了` };
+    if (!(await store.hasMessages(resumeId))) {
+      return { ok: false, error: `运行 ${resumeId} 没留下可续的对话历史（只有 0.1.34 之后跑过、且真的走过模型循环的运行才有），只能新开一条` };
+    }
+    const messages = await store.readMessages(resumeId);
+    if (!messages || !messages.length) {
+      return { ok: false, error: `运行 ${resumeId} 的对话历史读不出来（文件损坏或为空），只能新开一条` };
+    }
+    return { ok: true, messages, from: resumeId };
+  };
+
   const runTool = async (args: any, session: any) => {
-    const made = createRun(args, String(session?.channel || session?.origin?.platform || ""), session);
+    const resumed = await resolveResume(args);
+    if (!resumed.ok) return { ok: false, error: resumed.error };
+    const made = createRun(args, String(session?.channel || session?.origin?.platform || ""), session, resumed.messages, resumed.from);
     if ("error" in made) return { ok: false, error: made.error };
     const { slot, run } = made as any;
     void saveRun(run);
-    void pushEvent(run.id, { at: Date.now(), type: "created", task: summarize(run.task, 200), model: run.model, mode: run.mode, label: run.label });
+    void pushEvent(run.id, { at: Date.now(), type: "created", task: summarize(run.task, 200), model: run.model, mode: run.mode, label: run.label, ...(run.resume ? { resume: run.resume } : {}) });
     queue.push(run.id);
     pump();
 
@@ -455,6 +503,7 @@ export async function apply(ctx: Context) {
     const loopId = String(args?.loop ?? "").trim();
     if (!wait) {
       const bits = ["异步运行中"];
+      if (run.resume) bits.push(`接着 ${run.resume} 的上下文跑`);
       if (loopId) bits.push(`跑完自动记到自我迭代 ${loopId}`);
       if (wakeIntent.wanted) bits.push("跑完自动叫醒 WL");
       return {
@@ -463,6 +512,7 @@ export async function apply(ctx: Context) {
         status: live.get(run.id)?.run.status || run.status,
         model: run.model,
         backend: run.backend,
+        ...(run.resume ? { resume: run.resume } : {}),
         note: bits.join("；") + "。结果不会自动发回对话，用 subagent_status（id 或不带 id）或 subagent_list 查。",
         loop: loopId || undefined,
         wake: wakeIntent.wanted ? (wakeIntent.profile || "(第一个分页)") : undefined,
@@ -491,6 +541,7 @@ export async function apply(ctx: Context) {
       ...(latest.galleryIds?.length ? { galleryIds: latest.galleryIds } : {}),
       ...(latest.qqImage ? { qqImage: latest.qqImage } : {}),
       ...(latest.sendHint ? { sendHint: latest.sendHint } : {}),
+      ...(latest.resume ? { resume: latest.resume } : {}),
       ...(links?.loop ? { loop: { id: links.loop.id, ok: links.loop.ok, round: links.loop.round, note: links.loop.note } } : {}),
       ...(links?.wake ? { wake: { ok: links.wake.ok, profile: links.wake.profile, note: links.wake.note } } : {}),
       ...(linkNotes(links).length ? { note: linkNotes(links).join("；") } : {}),
@@ -500,21 +551,22 @@ export async function apply(ctx: Context) {
   // ── 注册工具 ────────────────────────────────────────
   ctx.tools.register({
     name: "subagent_run",
-    description: "派一个子代理：在独立上下文里用指定模型跑一件事，把最终结果交回来。适合机械活（大范围搜索、读一堆文件、整理归类、代码审查）、需要干净上下文的长调查；简单问答、要你亲自和用户来回确认的事别派。可以一次同时开多个（每个都会返回独立 id），也可以用 wait:false 异步开来后各干各的。默认只读；改文件要显式 mode=\"workspace-write\"。工具（读/写/命令）经「手」插件执行，不传则用设置里的工具清单/tools 参数覆盖。模型来自 WL「模型服务」里已启用的可调用对话模型（没有就去模型服务加一个，或 model=\"doubao\" 走豆包桌面端；**用户说让豆包画图/生图时，用本工具并传 model=\"doubao\"，不要调 draw(backend=\"doubao\")——draw 没有豆包后端**）。可选联动（默认都不开）：传 loop=<loopId> 会在这次运行结束后自动调 loop_round 记一轮（记不上不影响运行，结果里会写「未能记到自我迭代：…」；用了它就**别**在主会话里再自己调 loop_round，免得记两轮）；传 wake:true 会在跑完后调自我唤醒（selfcare/wake）的 fire 叫醒 WL（异步运行默认就会叫醒，见设置 wakeOnDone）。",
+    description: "派一个子代理：在独立上下文里用指定模型跑一件事，把最终结果交回来。适合机械活（大范围搜索、读一堆文件、整理归类、代码审查）、需要干净上下文的长调查；简单问答、要你亲自和用户来回确认的事别派。可以一次同时开多个（每个都会返回独立 id），也可以用 wait:false 异步开来后各干各的。默认只读；改文件要显式 mode=\"workspace-write\"。**接着一个已有子代理继续干（同一个上下文）用 resume=<上次的 run id>，别再另开一个。**工具（读/写/命令）经「手」插件执行，不传则用设置里的工具清单/tools 参数覆盖。模型来自 WL「模型服务」里已启用的可调用对话模型（没有就去模型服务加一个，或 model=\"doubao\" 走豆包桌面端；**用户说让豆包画图/生图时，用本工具并传 model=\"doubao\"，不要调 draw(backend=\"doubao\")——draw 没有豆包后端**）。可选联动（默认都不开）：传 loop=<loopId> 会在这次运行结束后自动调 loop_round 记一轮（记不上不影响运行，结果里会写「未能记到自我迭代：…」；用了它就**别**在主会话里再自己调 loop_round，免得记两轮）；传 wake:true 会在跑完后调自我唤醒（selfcare/wake）的 fire 叫醒 WL（异步运行默认就会叫醒，见设置 wakeOnDone）。",
     schema: {
       type: "object",
       properties: {
         task: { type: "string", description: "要子代理做的具体任务，越清楚越好" },
         label: { type: "string", description: "短标题（可选，页面显示用）" },
         model: { type: "string", description: "模型配置 ID（可选，省略用设置里的默认模型；可用 doubao 走豆包桌面端；让豆包画图/生图就用它这个 model，不用 draw）" },
-        max_steps: { type: "integer", description: "最多几步（默认用设置）" },
+        max_steps: { type: "integer", description: "最多几步（1–120，默认用设置里的 maxSteps；放开步数只是别让它走到一半被喊停，活还是尽量一次看完就收）" },
         mode: { type: "string", description: "read-only（默认，只读）或 workspace-write（可写）" },
         tools: { type: "array", items: { type: "string" }, description: "本次允许的工具名（可选，省略用设置里的）" },
         wait: { type: "boolean", description: "true（默认）同步等结果；false 立刻返回 id，结果稍后自己查" },
         loop: { type: "string", description: "自我迭代（selfcare/loop）的 loop id：这次跑完自动调 loop_round 记一轮（by=子代理、did=标题+状态、result=最终结果）。用了它主会话就别再自己调 loop_round" },
         wake: { type: ["boolean", "string"], description: "跑完要不要叫醒 WL（selfcare/wake 的 fire）。不传：听设置 wakeOnDone（默认关）；true：叫醒；false：不叫；也可以直接填分页 id" },
+        resume: { type: "string", description: "续跑：填一条已结束运行的 id，把那次留下的对话历史接回来接着干（同一个代理接着聊，不是新开）。传了它 task 可以只写这次新的话，也可以不写" },
       },
-      required: ["task"],
+      required: [],
     },
     danger: "ask",
     async run(args: any, session: any) {
@@ -527,10 +579,18 @@ export async function apply(ctx: Context) {
     },
   });
 
-  const runSummary = (r: Run) => ({
+  /** 一条运行能不能被 resume：
+   *  已结束（不是 running/queued）、不是豆包后端、而且真的留下了 .messages.json。
+   *  老运行没有历史，光看状态会骗人，所以必须查 messages 索引。 */
+  const canResume = (r: Run, has: Set<string>) =>
+    r.backend !== "doubao" && r.status !== "running" && r.status !== "queued" && has.has(r.id);
+
+  const runSummary = (r: Run, has: Set<string> = new Set()) => ({
     id: r.id, label: r.label, status: r.status, model: r.model, backend: r.backend, steps: r.steps, maxSteps: r.maxSteps,
     usage: r.usage, started: r.started, ended: r.ended, durationMs: r.durationMs,
     task: summarize(r.task, 80), error: r.error, text: r.status === "completed" ? summarize(r.text, 600) : undefined,
+    ...(r.resume ? { resume: r.resume } : {}),
+    resumable: canResume(r, has),
   });
 
   ctx.tools.register({
@@ -551,16 +611,23 @@ export async function apply(ctx: Context) {
           const rec = liveSlot ? { ...liveSlot.run } : (await store.list()).find((r: Run) => r.id === id);
           if (!rec) return JSON.stringify({ ok: false, error: "没有这个运行：" + id });
           const ev = await store.readEvents(id, { offset: 0, limit: 60 });
-          return JSON.stringify({ ok: true, run: rec, events: ev.events.slice(-40), eventsTotal: ev.total });
+          const has = await store.messagesIndex();
+          const resumable = canResume(rec as Run, has);
+          return JSON.stringify({
+            ok: true, run: rec, events: ev.events.slice(-40), eventsTotal: ev.total,
+            resumable,
+            ...(resumable ? { resumeHint: `要接着这次继续干：subagent_run({ task, resume: "${id}" })` } : {}),
+          });
         }
         const rows = await listAll();
+        const has = await store.messagesIndex();
         return JSON.stringify({
           ok: true,
           running: rows.filter((r) => r.status === "running").length,
           queued: rows.filter((r) => r.status === "queued").length,
           maxConcurrent: cfg.maxConcurrent,
           today: todayStats(rows),
-          runs: rows.slice(0, 20).map(runSummary),
+          runs: rows.slice(0, 20).map((r) => runSummary(r, has)),
         });
       } catch (error: any) {
         return JSON.stringify({ ok: false, error: String(error?.message ?? error) });
@@ -577,8 +644,9 @@ export async function apply(ctx: Context) {
       try {
         await reload();
         const rows = await listAll();
+        const has = await store.messagesIndex();
         const n = Math.min(50, Math.max(1, Number(args?.limit) || 10));
-        return JSON.stringify({ ok: true, runs: rows.slice(0, n).map(runSummary) });
+        return JSON.stringify({ ok: true, runs: rows.slice(0, n).map((r) => runSummary(r, has)) });
       } catch (error: any) {
         return JSON.stringify({ ok: false, error: String(error?.message ?? error) });
       }
@@ -623,7 +691,7 @@ export async function apply(ctx: Context) {
 
   ctx.tools.register({
     name: "subagent_delete",
-    description: "删掉一条已结束（完成/失败/取消）的子代理记录（连同过程轨迹）。运行中或排队中的要先 subagent_stop 或等它结束。",
+    description: "删掉一条已结束（完成/失败/取消/超步数/中断…）的子代理记录（连同过程轨迹与对话历史 .messages.json，删了就不能再 resume 它）。运行中或排队中的要先 subagent_stop 或等它结束。",
     schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
     danger: "ask",
     async run(args: any) {
@@ -696,6 +764,7 @@ export async function apply(ctx: Context) {
     try {
       await reload();
       const rows = await listAll();
+      const has = await store.messagesIndex();
       const models = chatModels().map((m: any) => ({ id: m.id, name: m.name, model: m.model }));
       const hands = ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node"].filter((n) => handsAvailable().includes(n));
       json(res, 200, {
@@ -717,7 +786,7 @@ export async function apply(ctx: Context) {
           qq: !!(optionalServices.qq && optionalServices.qq.outboundMediaApiVersion === "1.0.0" && typeof optionalServices.qq.sendMedia === "function"),
           groupTool: groupImageTool() || undefined,
         },
-        runs: rows.slice(0, 30).map((r) => ({ ...r, text: undefined })),
+        runs: rows.slice(0, 30).map((r) => ({ ...r, text: undefined, resumable: canResume(r, has) })),
       });
     } catch (error: any) {
       json(res, 500, { ok: false, error: String(error?.message ?? error) });
@@ -735,14 +804,17 @@ export async function apply(ctx: Context) {
   ctx.web.api("/plugins/buddy-credits/subagent/run", async (req: any, res: any) => {
     try {
       const input = await readBody(req);
-      const made = createRun(input, "web", { permission: "full" });
+      // 页面上的「续跑」走同一条路：传 resume=<旧 run id> 就把那次的对话历史接回来（校验和工具入口一致）
+      const resumed = await resolveResume(input);
+      if (!resumed.ok) return json(res, 400, { ok: false, error: resumed.error });
+      const made = createRun(input, "web", { permission: "full" }, resumed.messages, resumed.from);
       if ("error" in made) return json(res, 400, { ok: false, error: made.error });
       const { run } = made as any;
       await saveRun(run);
-      await pushEvent(run.id, { at: Date.now(), type: "created", task: summarize(run.task, 200), model: run.model, mode: run.mode, label: run.label });
+      await pushEvent(run.id, { at: Date.now(), type: "created", task: summarize(run.task, 200), model: run.model, mode: run.mode, label: run.label, ...(run.resume ? { resume: run.resume } : {}) });
       queue.push(run.id);
       pump();
-      json(res, 200, { ok: true, id: run.id, status: run.status, model: run.model });
+      json(res, 200, { ok: true, id: run.id, status: run.status, model: run.model, ...(run.resume ? { resume: run.resume } : {}) });
     } catch (error: any) { json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
   });
 

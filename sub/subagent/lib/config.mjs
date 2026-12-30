@@ -11,6 +11,10 @@ export const READONLY_TOOLS = ["hands_list", "hands_read"];
 export const DOUBAO_DEFAULT_EXE = "G:\\Doubao\\app\\Doubao.exe";
 export const DOUBAO_DEFAULT_PORT = 9223;
 
+/** 最大步数的硬上限（设置里的 maxSteps 与单次 max_steps 都夹在 1–MAX_STEPS）。
+ *  写在一处，别在 index.ts / page.mjs 各抄一个数字，改漏一处就出现「能设不能跑」。 */
+export const MAX_STEPS = 120;
+
 export const DEFAULT_SYSTEM_PROMPT = [
   "你是 WhaleLife 的子代理：在一个独立上下文里替主对话把一件事干完，然后把结果交回去。",
   "",
@@ -67,7 +71,7 @@ export function normalizeConfig(raw) {
   return {
     defaultModel: str(r.defaultModel),
     fallbackModels: [...new Set(strList(r.fallbackModels))],
-    maxSteps: intIn(r.maxSteps, 1, 50, DEFAULTS.maxSteps),
+    maxSteps: intIn(r.maxSteps, 1, MAX_STEPS, DEFAULTS.maxSteps),
     timeoutSec: intIn(r.timeoutSec, 10, 1800, DEFAULTS.timeoutSec),
     maxOutputBytes: intIn(r.maxOutputBytes, 1000, 200000, DEFAULTS.maxOutputBytes),
     defaultMode: r.defaultMode === "workspace-write" ? "workspace-write" : "read-only",
@@ -105,7 +109,7 @@ export function validateConfigInput(input, current) {
   }
   if ("maxSteps" in src) {
     const n = Number(src.maxSteps);
-    if (!Number.isFinite(n) || n < 1 || n > 50) errors.push("最大步数要在 1 到 50 之间");
+    if (!Number.isFinite(n) || n < 1 || n > MAX_STEPS) errors.push(`最大步数要在 1 到 ${MAX_STEPS} 之间`);
     else out.maxSteps = Math.trunc(n);
   }
   if ("timeoutSec" in src) {

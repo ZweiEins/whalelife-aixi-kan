@@ -3,12 +3,12 @@
  * 用法：node selftest.mjs
  */
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { normalizeConfig, validateConfigInput, DEFAULTS, HANDS_TOOLS } from "../lib/config.mjs";
+import { normalizeConfig, validateConfigInput, DEFAULTS, HANDS_TOOLS, MAX_STEPS } from "../lib/config.mjs";
 import { runLoop, buildSystemPrompt } from "../lib/loop.mjs";
-import { RunStore, newRunId, validRunId, truncateBytes, summarize } from "../lib/store.mjs";
+import { RunStore, newRunId, validRunId, truncateBytes, summarize, fitMessages, MAX_MESSAGES_BYTES } from "../lib/store.mjs";
 
 let pass = 0, fail = 0;
 async function check(name, fn) {
@@ -32,7 +32,7 @@ await check("默认配置：只读、12 步、2 并发、全部工具", () => {
 });
 await check("非法值收成合法值，不保留脏数据", () => {
   const c = normalizeConfig({ maxSteps: 999, timeoutSec: -1, maxConcurrent: 99, maxRuns: 0, defaultMode: "hack", allowedTools: ["hands_read", "nope"], doubao: { port: "abc" } });
-  assert.equal(c.maxSteps, 50);
+  assert.equal(c.maxSteps, 120);
   assert.equal(c.timeoutSec, 10);
   assert.equal(c.maxConcurrent, 5);
   assert.equal(c.maxRuns, 1);
@@ -47,6 +47,18 @@ await check("保存校验：越界数值报错", () => {
   const r = validateConfigInput({ maxSteps: 0, timeoutSec: 5, maxConcurrent: 9, doubao: { checkinTime: "25:00" } }, DEFAULTS);
   assert.equal(r.ok, false);
   assert.ok(r.errors.length >= 4);
+});
+await check("步数上限：常量与三处用法一致（1–120），正是 120 与 121 的边界", () => {
+  assert.equal(MAX_STEPS, 120);
+  assert.equal(normalizeConfig({ maxSteps: 120 }).maxSteps, 120);
+  assert.equal(normalizeConfig({ maxSteps: 121 }).maxSteps, 120);      // 越界收回 120
+  assert.equal(normalizeConfig({ maxSteps: 1 }).maxSteps, 1);
+  assert.equal(normalizeConfig({ maxSteps: 0 }).maxSteps, 1);
+  // 保存校验：120 通过，121 报错（错误文案里带动态的 MAX_STEPS）
+  assert.equal(validateConfigInput({ maxSteps: 120 }, DEFAULTS).ok, true);
+  const bad = validateConfigInput({ maxSteps: 121 }, DEFAULTS);
+  assert.equal(bad.ok, false);
+  assert.match(bad.errors.join("|"), /最大步数要在 1 到 120 之间/);
 });
 await check("保存校验：合法值通过并保留未提到的字段", () => {
   const cur = normalizeConfig({ defaultModel: "model_x", allowedTools: ["hands_read"] });
@@ -217,13 +229,104 @@ await check("中断标记：插件启动把 running/queued 标成 interrupted", 
   assert.equal(rows.filter((r) => r.status === "interrupted").length, 2);
   assert.equal(rows.find((r) => r.id === "sa-20260101-done").status, "completed");
 });
-await check("删除只删对应两个文件", async () => {
+await check("删除连带删掉 .messages.json（删了就不能再 resume）", async () => {
   const s4 = new RunStore(join(dir, "del"), {});
   await s4.save({ id: "sa-20260102-aaaa", status: "completed", started: 1 });
   await s4.appendEvent("sa-20260102-aaaa", { at: 1, type: "x" });
+  await s4.saveMessages("sa-20260102-aaaa", [{ role: "user", content: "hi" }]);
+  assert.equal(await s4.hasMessages("sa-20260102-aaaa"), true);
   assert.equal(await s4.remove("sa-20260102-aaaa"), true);
   assert.equal((await s4.list()).length, 0);
+  assert.equal(await s4.hasMessages("sa-20260102-aaaa"), false);
+  assert.equal(await s4.readMessages("sa-20260102-aaaa"), null);
   assert.equal(await s4.remove("../etc/passwd"), false);
+});
+await check("对话历史：存得下、读得回；空/坏/没有文件一律 null（老运行续不了）", async () => {
+  const s5 = new RunStore(join(dir, "messages"), {});
+  const msgs = [{ role: "system", content: "s" }, { role: "user", content: "看文件" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "hands_read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: "内容" }];
+  assert.equal(await s5.saveMessages("sa-20260103-aaaa", msgs), true);
+  const back = await s5.readMessages("sa-20260103-aaaa");
+  assert.equal(back.length, 4);
+  assert.equal(back[3].role, "tool");
+  assert.equal(back[2].tool_calls[0].function.name, "hands_read");
+  assert.equal(await s5.readMessages("sa-20260103-nope"), null);
+  assert.equal(await s5.saveMessages("../evil", msgs), false);
+  // 空文件/坏 JSON → null，别把脏数据喂给模型
+  await writeFile(join(dir, "messages", "sa-20260103-bad.json.messages.json"), "{not json", "utf8");
+  assert.equal(await s5.readMessages("sa-20260103-bad"), null);
+  await writeFile(join(dir, "messages", "sa-20260103-empty.messages.json"), "[]", "utf8");
+  assert.equal(await s5.readMessages("sa-20260103-empty"), null);
+});
+await check("messagesIndex：有哪些运行留有可续历史（不用整份读）", async () => {
+  const s6 = new RunStore(join(dir, "messages"), {});
+  const idx = await s6.messagesIndex();
+  assert.ok(idx.has("sa-20260103-aaaa"));
+  assert.equal(idx.has("sa-20260102-aaaa"), false);
+});
+await check("history 裁剪：保 system + 最近若干条，不切碎、开头不落在孤立 tool 上", () => {
+  const big = (i) => ({ role: i % 2 ? "assistant" : "user", content: "x".repeat(500) });
+  const msgs = [{ role: "system", content: "规则" }];
+  for (let i = 1; i <= 40; i++) msgs.push({ ...big(i), content: `m${i} ` + "x".repeat(500) });
+  const r = fitMessages(msgs, 4000);
+  assert.equal(r.truncated, true);
+  assert.ok(r.dropped > 0);
+  assert.equal(r.messages[0].role, "system");
+  assert.match(r.messages[0].content, /历史已裁剪/);   // 裁剪说明写在 system 末尾
+  assert.equal(r.messages[1].role !== "tool", true);
+  assert.equal(r.messages[r.messages.length - 1].content, msgs[msgs.length - 1].content);   // 最新的一条一定在
+  assert.ok(Buffer.byteLength(JSON.stringify(r.messages), "utf8") <= 4000);
+  // 不超上限 → 原样返回，一条不动
+  const small = [{ role: "system", content: "s" }, { role: "user", content: "u" }];
+  const r2 = fitMessages(small, 10000);
+  assert.equal(r2.truncated, false);
+  assert.equal(r2.dropped, 0);
+  assert.equal(r2.messages.length, 2);
+  assert.equal(r2.messages, small);
+  // 裁剪后开头不能是孤立 tool（对应的 assistant tool_calls 被裁掉了）
+  const withTools = [{ role: "system", content: "s" }, { role: "user", content: "u" }];
+  for (let i = 0; i < 20; i++) {
+    withTools.push({ role: "assistant", content: null, tool_calls: [{ id: "c" + i, type: "function", function: { name: "hands_read", arguments: "{}" } }] });
+    withTools.push({ role: "tool", tool_call_id: "c" + i, content: "x".repeat(600) });
+  }
+  const r3 = fitMessages(withTools, 3000);
+  assert.equal(r3.messages[0].role, "system");
+  assert.notEqual(r3.messages[1].role, "tool", "裁剪后开头是孤立的 tool 消息，模型会拒");
+  assert.ok(MAX_MESSAGES_BYTES >= 512 * 1024);
+});
+await check("saveMessages 落盘前先按上限裁剪（不会把十几 MB 的历史整份写盘）", async () => {
+  const s7 = new RunStore(join(dir, "cap"), {});
+  const msgs = [{ role: "system", content: "s" }];
+  for (let i = 0; i < 1200; i++) msgs.push({ role: i % 2 ? "assistant" : "user", content: "y".repeat(1000) });  // ≈1.2 MB，超 1 MiB 上限
+  await s7.saveMessages("sa-20260104-aaaa", msgs);
+  const back = await s7.readMessages("sa-20260104-aaaa");
+  assert.ok(back.length < msgs.length, "没裁剪，整份写进去了");
+  assert.ok(Buffer.byteLength(JSON.stringify(back), "utf8") <= MAX_MESSAGES_BYTES + 512);
+});
+await check("孤儿文件：没有 .json 记录的 .messages.json / .events.jsonl 会被清掉", async () => {
+  const d = join(dir, "orphan");
+  const s8 = new RunStore(d, {});
+  await s8.save({ id: "sa-20260105-live", status: "completed", started: 1 });
+  await s8.saveMessages("sa-20260105-live", [{ role: "user", content: "x" }]);
+  await writeFile(join(d, "sa-20260105-orphan.messages.json"), "[]", "utf8");
+  await writeFile(join(d, "sa-20260105-orphan.events.jsonl"), "{}\n", "utf8");
+  const gone = await s8.sweepOrphans();
+  assert.deepEqual(gone, ["sa-20260105-orphan"]);
+  assert.equal(await s8.hasMessages("sa-20260105-orphan"), false);
+  assert.equal(await s8.hasMessages("sa-20260105-live"), true);   // 有 .json 记录的不算孤儿，别动
+});
+await check("prune 连带删 .messages.json（不然清理完磁盘还是涨）", async () => {
+  const d = join(dir, "prune2");
+  const s9 = new RunStore(d, {});
+  for (let i = 0; i < 4; i++) {
+    const id = "sa-2026010" + i + "-bbbb";
+    await s9.save({ id, status: "completed", started: 100 + i });
+    await s9.saveMessages(id, [{ role: "user", content: "x".repeat(50) }]);
+  }
+  const removed = await s9.prune(2);
+  assert.equal(removed.length, 2);
+  assert.equal((await s9.messagesIndex()).size, 2);
 });
 await check("截断按字节、不切坏中文；摘要压空白", () => {
   const t = truncateBytes("中".repeat(2000), 1000);
@@ -252,6 +355,29 @@ await check("页面内联脚本：无变化时不重写 DOM（防 1.8s 轮询重
   assert.match(inlineScript, /box\.replaceChildren\(\.\.\.nodes\)/);
   // 不许再有无条件的整块 innerHTML 重写卡片区
   assert.ok(!/\$\("cards"\)\.innerHTML\s*=/.test(inlineScript), "renderCards 仍在无条件重写 cards.innerHTML");
+});
+
+await check("页面：步数输入框与提示都是 1–120（跟 config.MAX_STEPS 一致），没有残留 1–50", () => {
+  assert.match(pageHtml, /id="s-steps"[^>]*max="120"/);
+  assert.match(pageHtml, /id="q-steps"[^>]*max="120"/);
+  assert.match(pageHtml, /最大步数（1–120）/);
+  assert.ok(!/最大步数（1–50）/.test(pageHtml), "页面还留着 1–50");
+  assert.ok(!/max="50"/.test(pageHtml), "页面还有 max=50 的输入框");
+});
+
+await check("页面：接入了 resume（续跑按钮 + 提示条 + 接入说明里的用法/限制）", () => {
+  assert.match(pageHtml, /id="q-resume"/);
+  assert.match(inlineScript, /data-resume=/);
+  assert.match(inlineScript, /RESUME_FROM/);
+  assert.match(inlineScript, /resume: RESUME_FROM/);
+  // 接入说明里写清用法、老运行续不了、只能接已结束的、豆包续不了
+  assert.match(pageHtml, /续跑（resume）/);
+  assert.match(pageHtml, /0\.1\.35 之前跑的老运行没留对话历史，续不了|0\.1\.35 之前的老运行没有对话历史，续不了/);
+  assert.match(pageHtml, /只能接<b>已结束<\/b>的运行/);
+  assert.match(pageHtml, /豆包后端一问一答，续不了/);
+  // 群聊卡死那条教训写进已知限制
+  assert.match(pageHtml, /群聊里别派长活/);
+  assert.match(pageHtml, /32 万多 token/);
 });
 
 // ── 豆包图 → 图库 → QQ（gallery/qq 公开服务；群聊只入库给提示，不擅自发）──────────
@@ -696,6 +822,200 @@ await check("端到端：到步数上限也照样记一轮（did/result 里带�
     assert.match(hit.args.result, /【到步数上限】/);
     assert.equal(out.loop.ok, true);
     assert.match(out.note, /已记第 2 轮/);
+  });
+});
+
+await check("端到端：resume 续跑接上旧对话历史，不是新开一个", async () => {
+  await withIsolated(async () => {
+    const seen = [];
+    const { ctx, state } = makeCtx();
+    ctx.tools.call = async (name, args, session) => {
+      state.calls.push({ name, args, session });
+      return { ok: true, result: "文件内容" };
+    };
+    let turn = 0;
+    state.chat = (o) => {
+      seen.push(JSON.parse(JSON.stringify(o.messages)));
+      turn += 1;
+      if (turn === 1) return { text: "", toolCalls: [{ id: "c1", name: "hands_list", arguments: JSON.stringify({ path: "z" }) }] };
+      return { text: "第一次干完", toolCalls: [] };
+    };
+    await applyPlugin(ctx);
+    const a = JSON.parse(await state.registered.get("subagent_run").run({ task: "第一段活", label: "第一段" }, { permission: "full" }));
+    assert.equal(a.ok, true);
+    assert.equal(a.resume, undefined);
+
+    // 续跑：同一个代理接着聊
+    state.chat = (o) => {
+      seen.push(JSON.parse(JSON.stringify(o.messages)));
+      return { text: "接着上次的干完了", toolCalls: [] };
+    };
+    const b = JSON.parse(await state.registered.get("subagent_run").run({ task: "接着干", resume: a.id }, { permission: "full" }));
+    assert.equal(b.ok, true, JSON.stringify(b));
+    assert.equal(b.resume, a.id);
+    assert.equal(b.id !== a.id, true);
+    assert.equal(b.text, "接着上次的干完了");
+    const lastMsgs = seen[seen.length - 1];
+    assert.ok(lastMsgs.some((m) => m.role === "tool" && String(m.content).includes("文件内容")), "续跑没有带上旧的工具结果");
+    assert.equal(lastMsgs[lastMsgs.length - 1].role, "user");
+    assert.match(lastMsgs[lastMsgs.length - 1].content, /接着干/);
+    assert.equal(lastMsgs.filter((m) => m.role === "system").length, 1);
+  });
+});
+
+await check("端到端：resume 指到不存在的/还在跑的运行会如实报错", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "完" });
+    await applyPlugin(ctx);
+    const b = JSON.parse(await state.registered.get("subagent_run").run({ task: "接着干", resume: "sa-nope" }, { permission: "full" }));
+    assert.equal(b.ok, false);
+    assert.match(b.error, /没有这条运行可续/);
+  });
+});
+
+await check("端到端：resume 的边界——排队中/豆包/老运行没历史/非法 id 都如实报错，不偷偷新开", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "完" });
+    await applyPlugin(ctx);
+    // 先把仓库塞几条假运行（直接写 data/runs）
+    const { RunStore } = await import("../lib/store.mjs");
+    const st = new RunStore(join(e2eDataDir, "runs"), {});
+    // ① 排队中（内存里 live）
+    await st.save({ id: "sa-20260110-old1", status: "completed", started: 1, backend: "llm", model: "model_test_chat" });
+    await st.saveMessages("sa-20260110-old1", [{ role: "system", content: "s" }, { role: "user", content: "旧任务" }]);
+    // ② 老运行：有 .json、没 messages（0.1.35 之前跑的那种）
+    await st.save({ id: "sa-20260110-nomsg", status: "completed", started: 2, backend: "llm", model: "model_test_chat" });
+    // ③ 豆包后端
+    await st.save({ id: "sa-20260110-db", status: "completed", started: 3, backend: "doubao", model: "doubao" });
+    await st.saveMessages("sa-20260110-db", [{ role: "system", content: "s" }, { role: "user", content: "画图" }]);
+    // ④ 还在输/排队
+    await st.save({ id: "sa-20260110-run", status: "running", started: 4, backend: "llm", model: "model_test_chat" });
+    await st.saveMessages("sa-20260110-run", [{ role: "user", content: "x" }]);
+
+    const run = state.registered.get("subagent_run").run;
+    const r1 = JSON.parse(await run({ resume: "sa-20260110-nomsg" }, { permission: "full" }));
+    assert.equal(r1.ok, false);
+    assert.match(r1.error, /没留下可续的对话历史/);
+    const r2 = JSON.parse(await run({ resume: "sa-20260110-db" }, { permission: "full" }));
+    assert.equal(r2.ok, false);
+    assert.match(r2.error, /豆包后端/);
+    const r3 = JSON.parse(await run({ resume: "sa-20260110-run" }, { permission: "full" }));
+    assert.equal(r3.ok, false);
+    assert.match(r3.error, /还在跑\/排队/);
+    const r4 = JSON.parse(await run({ resume: "sa-..bad" }, { permission: "full" }));
+    assert.equal(r4.ok, false);
+    assert.match(r4.error, /ID 无效/);
+    // 以上都不该私自新开一条
+    const after = await st.list();
+    assert.equal(after.length, 4);
+    // 空的 task + 没有 resume → 照旧报 task 不能为空
+    const r5 = JSON.parse(await run({}, { permission: "full" }));
+    assert.equal(r5.ok, false);
+    assert.match(r5.error, /task 不能为空/);
+  });
+});
+
+await check("端到端：resume 时 system 提示按本次的 mode 重新生成（只读→可写不能还按旧提示）", async () => {
+  await withIsolated(async () => {
+    const seen = [];
+    const { ctx, state } = makeCtx();
+    state.chat = (o) => { seen.push(JSON.parse(JSON.stringify(o.messages))); return { text: "好", toolCalls: [] }; };
+    await applyPlugin(ctx);
+    const a = JSON.parse(await state.registered.get("subagent_run").run({ task: "只读活", mode: "read-only" }, { permission: "full" }));
+    assert.equal(a.ok, true);
+    const b = JSON.parse(await state.registered.get("subagent_run").run({ task: "改成可写", mode: "workspace-write", resume: a.id }, { permission: "full" }));
+    assert.equal(b.ok, true);
+    const first = seen[0][0];
+    const last = seen[seen.length - 1][0];
+    assert.equal(first.role, "system");
+    assert.ok(/只读/.test(first.content), "第一次应当是只读提示");
+    assert.ok(/可写/.test(last.content), "续跑那次应当换成可写提示");
+    assert.equal(seen[seen.length - 1].filter((m) => m.role === "system").length, 1, "续跑不该带两条 system");
+  });
+});
+
+await check("端到端：同一条旧运行被续两次——各自独立、互不串，旧的历史文件不被改写", async () => {
+  await withIsolated(async () => {
+    const seen = [];
+    const { ctx, state } = makeCtx();
+    let turn = 0;
+    state.chat = (o) => { seen.push(JSON.parse(JSON.stringify(o.messages))); turn += 1; return { text: "第一次干完", toolCalls: [] }; };
+    await applyPlugin(ctx);
+    const a = JSON.parse(await state.registered.get("subagent_run").run({ task: "原本的活" }, { permission: "full" }));
+    assert.equal(a.ok, true);
+
+    const { RunStore } = await import("../lib/store.mjs");
+    const st = new RunStore(join(e2eDataDir, "runs"), {});
+    const before = JSON.stringify(await st.readMessages(a.id));
+
+    state.chat = (o) => { seen.push(JSON.parse(JSON.stringify(o.messages))); return { text: "分支一", toolCalls: [] }; };
+    const b1 = JSON.parse(await state.registered.get("subagent_run").run({ task: "分支一", resume: a.id }, { permission: "full" }));
+    state.chat = (o) => { seen.push(JSON.parse(JSON.stringify(o.messages))); return { text: "分支二", toolCalls: [] }; };
+    const b2 = JSON.parse(await state.registered.get("subagent_run").run({ task: "分支二", resume: a.id }, { permission: "full" }));
+
+    assert.equal(b1.ok, true); assert.equal(b2.ok, true);
+    assert.notEqual(b1.id, b2.id);
+    assert.equal(b1.resume, a.id); assert.equal(b2.resume, a.id);
+    // 旧的历史文件没被改写（只读）
+    assert.equal(JSON.stringify(await st.readMessages(a.id)), before);
+    // 两个续跑各自有一份历史，最后一条 user 分别是「分支一」「分支二」——没串
+    const m1 = await st.readMessages(b1.id);
+    const m2 = await st.readMessages(b2.id);
+    assert.match(String(m1[m1.length - 1].content), /分支一/);
+    assert.match(String(m2[m2.length - 1].content), /分支二/);
+    assert.ok(!m1.some((m) => /分支二/.test(String(m.content))), "分支一的上下文里混进了分支二");
+  });
+});
+
+await check("端到端：resume 时 task 留空也能接着跑（补一句 user，结尾不会落在 assistant 上）", async () => {
+  await withIsolated(async () => {
+    let msgs = null;
+    const { ctx, state } = makeCtx({ reply: "做完了" });
+    await applyPlugin(ctx);
+    const a = JSON.parse(await state.registered.get("subagent_run").run({ task: "第一段" }, { permission: "full" }));
+    assert.equal(a.ok, true);
+    state.chat = (o) => { msgs = JSON.parse(JSON.stringify(o.messages)); return { text: "接着做完了", toolCalls: [] }; };
+    const b = JSON.parse(await state.registered.get("subagent_run").run({ resume: a.id }, { permission: "full" }));
+    assert.equal(b.ok, true, JSON.stringify(b));
+    assert.equal(b.resume, a.id);
+    assert.equal(msgs[msgs.length - 1].role, "user", "结尾得是 user，不能拿 assistant 结尾去调模型");
+    assert.equal(msgs.filter((m) => m.role === "system").length, 1);
+  });
+});
+
+await check("端到端：重启后 interrupted 的运行（落过历史）仍能 resume", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "重启后接着干完了" });
+    const { RunStore } = await import("../lib/store.mjs");
+    const st = new RunStore(join(e2eDataDir, "runs"), {});
+    // 模拟：上次跑到一半被中断（.json 是 running，带一份历史）
+    await st.save({ id: "sa-20260111-intr", status: "running", started: 1, backend: "llm", model: "model_test_chat", task: "跑一半", steps: 2, maxSteps: 12, usage: { prompt: 0, completion: 0, total: 0, cached: 0 }, text: "", mode: "read-only", tools: ["hands_list", "hands_read"] });
+    await st.saveMessages("sa-20260111-intr", [{ role: "system", content: "s" }, { role: "user", content: "跑一半" }, { role: "assistant", content: "做到一半" }]);
+    await applyPlugin(ctx);   // apply 会 markInterrupted
+    const rows = await st.list();
+    assert.equal(rows.find((r) => r.id === "sa-20260111-intr").status, "interrupted");
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "接着跑完", resume: "sa-20260111-intr" }, { permission: "full" }));
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(out.resume, "sa-20260111-intr");
+    // 单条查询里 resumable 为真，且带一句 resumeHint
+    const stt = JSON.parse(await state.registered.get("subagent_status").run({ id: "sa-20260111-intr" }));
+    assert.equal(stt.resumable, true);
+    assert.match(stt.resumeHint, /resume/);
+  });
+});
+
+await check("端到端：删掉运行记录后就不能再 resume 它；列表里的 resumable 反映真实可续性", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "做完了" });
+    await applyPlugin(ctx);
+    const a = JSON.parse(await state.registered.get("subagent_run").run({ task: "先干一段" }, { permission: "full" }));
+    const list1 = JSON.parse(await state.registered.get("subagent_list").run({}));
+    assert.equal(list1.runs.find((r) => r.id === a.id).resumable, true);
+    const del = JSON.parse(await state.registered.get("subagent_delete").run({ id: a.id }));
+    assert.equal(del.ok, true);
+    const again = JSON.parse(await state.registered.get("subagent_run").run({ task: "接着干", resume: a.id }, { permission: "full" }));
+    assert.equal(again.ok, false);
+    assert.match(again.error, /没有这条运行可续/);
   });
 });
 
