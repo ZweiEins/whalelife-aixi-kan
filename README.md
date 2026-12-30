@@ -47,8 +47,8 @@
 积分页除了 WorkBuddy 的号卡，还会有千问办公、Qoder、MiniMax 三张平台卡；账号、模型、消耗三个页签也各带它们一块。这块的数据都来自本机已有的登录态，**插件自己不负责登录、也不起反代**，凭证过期了要去对应的工具里重新登录。
 
 - **千问办公（QwenWork）**：**必须借助别人的插件和网关才能用**，本插件只读它的登录态和额度，不自己接千问。
-  - 网关本体是 [magpie](https://github.com/yetone/magpie)（本机装在 `G:\麻雀\magpie`，配置在 `~/.config/magpie/`）。
-  - 千问这一路靠社区插件 [magpie-plugin-qwenwork](https://github.com/harwinvoid/magpie-plugin-qwenwork)，本机在 `G:\麻雀\plugins\qwenwork`。装插件：`magpie plugin add G:\麻雀\plugins\qwenwork`，再 `magpie plugin login qwenwork` 走设备码授权；登录态写在 `~/.config/magpie/plugin-auth.json` 的 `qwenwork` 里。
+  - 网关本体是 [magpie](https://github.com/yetone/magpie)（配置在 `~/.config/magpie/`）。
+  - 千问这一路靠社区插件 [magpie-plugin-qwenwork](https://github.com/harwinvoid/magpie-plugin-qwenwork)。装插件：`magpie plugin add harwinvoid/magpie-plugin-qwenwork`（或直接填仓库地址），再 `magpie plugin login qwenwork` 走设备码授权；登录态写在 `~/.config/magpie/plugin-auth.json` 的 `qwenwork` 里。**本插件不导入千问账号密码，也没有密码登录入口**，只能先装好上面两样、在 magpie 里授权登录，面板才读得到。
   - 使用千问模型要让 **magpie 和 qwenwork 插件都开着**（网关 `http://127.0.0.1:3425/v1`）；关掉后登录态没人续，面板读不到额度，模型也调不了。
   - 面板读额度走 `https://gateway.qwenwork.cn/api/v1/adapter/user/account-context`。千问的签到接口目前 404，卡上会写「签到接口未开放」，要签到请到千问客户端里手动签。
   - 千问卡上还有「做任务」按钮（走千问办公的任务中心）：按当前登录态读今日任务（上限/已做/剩余），把还能做的挑出来，**优先挑纯文字、一句话能交差的任务，要生成文件或调用工具的排后面**；模型优先用网关里标了免费的，没有免费的就挑倍率最便宜的，读不到清单就退回 `flash`。每个任务建一个千问会话、跑完删掉不累计；中途失败会把那个任务记下来跳过，继续下一个。运行中会显示当前在做哪个任务、用的什么模型。
@@ -144,6 +144,12 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 定位顺序是 `<WL>/core` → 更新器里 `active` 的版本 → 最新发布目录，先认正在跑的工作区；作者原版在本机 `state.json` 的 `active` 为 `null` 时会去改没在用的 `releases/0.1.6`。
 
 ## 更新
+
+### 0.1.36
+
+- 版本号正式升到 0.1.36（0.1.35 曾同名重打过，附件内容变过，这次起版本号与包一一对应）。
+- **千问办公说明改通用**：README / INSTALL 里原来写死的本机路径 `G:\麻雀\plugins\qwenwork` 去掉，改成通用装法 `magpie plugin add harwinvoid/magpie-plugin-qwenwork`；并写明**本插件不导入千问账号密码、没有密码登录入口**，要先装 magpie 和 qwenwork 插件、在 magpie 里设备码授权登录，面板才读得到。
+- 0.1.35 的全部修复都在本包里（端口避让 8788、`isWb` 不误认 waygate-mmcode、`反代开关.ps1` 同步、缺 hands 不判失败、resume 保留最终回答、三页 UI 重排）。
 
 ### 0.1.35
 

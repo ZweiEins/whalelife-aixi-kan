@@ -103,7 +103,7 @@ checkin.bat             :: 只签到
 
 这三家不是这个积分面板自带的，面板只读它们在本机的登录态；要用得先装下面这些：
 
-- **千问办公**：需要 [magpie](https://github.com/yetone/magpie) 和社区插件 [magpie-plugin-qwenwork](https://github.com/harwinvoid/magpie-plugin-qwenwork)。本机 magpie 装在 `G:\麻雀\magpie`，插件在 `G:\麻雀\plugins\qwenwork`。装插件：`magpie plugin add G:\麻雀\plugins\qwenwork`，再 `magpie plugin login qwenwork` 走设备码授权；登录态写在 `~/.config/magpie/plugin-auth.json` 的 `qwenwork` 里。用千问模型时 **magpie 和 qwenwork 插件都要开着**（网关 `http://127.0.0.1:3425/v1`），关掉后登录态没人续、额度读不到、模型也调不了。
+- **千问办公**：需要 [magpie](https://github.com/yetone/magpie) 和社区插件 [magpie-plugin-qwenwork](https://github.com/harwinvoid/magpie-plugin-qwenwork)。装插件：`magpie plugin add harwinvoid/magpie-plugin-qwenwork`（或直接填仓库地址），再 `magpie plugin login qwenwork` 走设备码授权；登录态写在 `~/.config/magpie/plugin-auth.json` 的 `qwenwork` 里。**本插件不导入千问账号密码，也没有密码登录入口**，得先装好 magpie 和 qwenwork 插件、在 magpie 里授权登录，面板才读得到。用千问模型时 **magpie 和 qwenwork 插件都要开着**（网关 `http://127.0.0.1:3425/v1`），关掉后登录态没人续、额度读不到、模型也调不了。
 - **Qoder（Qoder CN）**：`npm i -g waygate-qoder`，然后 `qoc login` 设备授权登录，凭证在 `~/.waygate/qoc/credential.json`。
 - **MiniMax（MiniMax Code）**：`npm i -g waygate-mmcode`，然后 `mmcode login` 设备授权登录，凭证在 `~/.waygate/mmcode/credential.json`。MiniMax 同一账号同时只有一个有效会话，给它用专用账号，别再拿这个号登官方客户端。
 
