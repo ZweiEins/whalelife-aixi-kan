@@ -1,7 +1,7 @@
 /*! WhaleLife「WorkBuddy」插件：查看 WorkBuddy 账号的积分余额、消耗走势与每日签到状态。 */
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -105,6 +105,8 @@ const QWENWORK_ORIGIN = "https://qwenwork.cn";
 const QWENWORK_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
 let qwenTaskRunning = false;
 let qwenTaskRun: any = null;
+/** 最近一次 getState 读到的千问余额快照，消耗页复用它，别再去上游读出一个不一样的数 */
+let qwenSnapshot: any = null;
 let qwenTaskInvalidate: (() => void) | null = null;
 const qwenTaskSkip = new Set<string>();
 function qwenTaskHeaders(a: any, extra: any = {}) {
@@ -338,6 +340,8 @@ const QODER_OPENAPI = "https://openapi.qoder.com.cn";
 const MMCODE_AUTH_FILE = join(homedir(), ".waygate", "mmcode", "credential.json");
 /** MiniMax Code 本地反代端口（waygate-mmcode 默认 8788） */
 const MMCODE_PORT = 8788;
+/** Qoder CN 的 qoc 反代默认端口（8789）——国内号端口池也要跳过，免得两个反代抢同一个端口 */
+const QODER_PORT = 8789;
 const MMCODE_API = "https://agent.minimax.cn";
 function qoderAuth() {
   try {
@@ -616,14 +620,22 @@ async function fetchMinimaxCredits() {
     grants
   };
 }
+const MM_CHECKIN_FILE = join(DATA, "mm-checkin.json");
+/** 上游 signin/status 在 claim 之后仍回 status=2（可签），没法靠它判今天签过。自己记一份当天签过的凭据。 */
+function mmCheckinLocal(): any {
+  const c = readJson(MM_CHECKIN_FILE, null);
+  if (!c || !c.at) return null;
+  return dayKey(new Date(Number(c.at))) === dayKey() ? c : null;
+}
 async function minimaxCheckinStatus() {
   if (!mmcodeAuth()) return { ok: false, error: "没有 MiniMax 登录态" };
   const r: any = await minimaxFetch("/minimax-cloud/api/v1/signin/status?timezone_id=Asia/Shanghai");
   if (!r.ok) return { ok: false, error: r.error };
   const days = Array.isArray(r.body?.data?.days) ? r.body.data.days : [];
   const today = days.find((d: any) => d && d.is_today === true);
-  const claimed = !!(today && today.status === 3);
-  return { ok: true, todayChecked: claimed, status: today ? (today.status === 3 ? "claimed" : today.status === 2 ? "claimable" : "unavailable") : "unknown", points: today?.points ?? null, bonus: today?.bonus_points ?? null };
+  const local = mmCheckinLocal();
+  const claimed = !!((today && today.status === 3) || local);
+  return { ok: true, todayChecked: claimed, status: claimed ? "claimed" : today ? (today.status === 2 ? "claimable" : "unavailable") : "unknown", points: today?.points ?? local?.points ?? null, bonus: today?.bonus_points ?? null };
 }
 
 async function minimaxClaim() {
@@ -638,6 +650,8 @@ async function minimaxClaim() {
   let after: any = null;
   if (!claimOk) after = await minimaxCheckinStatus();
   if (!claimOk && after && after.ok && !after.todayChecked) return { ok: false, error: "信号说是可以领，但服务器那边还是未签" };
+  // 上游 status 永远回 2，这里自己把「今天签过了」记下来，页面才不会一直喊未签、也不会重复点 claim
+  writeJson(MM_CHECKIN_FILE, { at: Date.now(), points: d.points ?? null, streak: d.day_no ?? null, claimId: d.claim_id || null });
   return { ok: true, result: "CLAIMED", rewardCredits: d.points ?? null, streak: d.day_no ?? null, message: "签到成功 +" + (d.points ?? "?") + " 积分" };
 }
 // ── 其他平台（千问办公 / Qoder / MiniMax）在 账号、模型、消耗 三页的只读数据 ──
@@ -647,6 +661,7 @@ function qwenworkAuthInfo() {
   return {
     ok: true,
     path: QWENWORK_AUTH_FILE,
+    pathShort: shortHome(QWENWORK_AUTH_FILE),
     name: a.name || a.accountId || "",
     uid: a.uid || "",
     expiresAt: a.expires || 0,
@@ -659,6 +674,7 @@ function qoderAuthInfo() {
   return {
     ok: true,
     path: QODER_AUTH_FILE,
+    pathShort: shortHome(QODER_AUTH_FILE),
     name: a.name || "",
     uid: a.uid || "",
     plan: a.userType || "",
@@ -669,7 +685,7 @@ function qoderAuthInfo() {
 function mmcodeAuthInfo() {
   const a = mmcodeAuth();
   if (!a) return { ok: false, error: "没找到 MiniMax 登录态（~/.waygate/mmcode/credential.json）" };
-  return { ok: true, path: MMCODE_AUTH_FILE, expiresAt: a.expiresAt || 0, canRefresh: !!a.refreshToken };
+  return { ok: true, path: MMCODE_AUTH_FILE, pathShort: shortHome(MMCODE_AUTH_FILE), expiresAt: a.expiresAt || 0, canRefresh: !!a.refreshToken };
 }
 async function platformAccounts() {
   const [qwSt, qdSt, mmSt] = await Promise.all([qwenworkCheckinStatus(), qoderCheckinStatus(), minimaxCheckinStatus()]);
@@ -680,7 +696,7 @@ async function platformAccounts() {
   const stamp = (ms: any) => {
     const n = Number(ms || 0);
     if (!n) return { tokenExpiresAt: "", tokenExpiresInHours: null };
-    return { tokenExpiresAt: fmtTime(n), tokenExpiresInHours: Math.round((n - Date.now()) / 3600000) };
+    return { tokenExpiresAt: fmtTime(n), tokenExpiresInHours: (n - Date.now()) / 3600000 };
   };
   const labels = platformLabels();
   const logins = readLogins();
@@ -712,7 +728,8 @@ async function platformModels() {
       qw.rows = list.filter((m: any) => m && String(m.id || "").startsWith("qwenwork/")).map((m: any) => ({
         id: String(m.id).slice("qwenwork/".length),
         name: m.display_name || m.name || m.id,
-        credits: "",
+        credits: m.free === true ? "免费" : (m.rate != null ? "x" + Number(m.rate).toFixed(2) : ""),
+        creditNum: m.free === true ? 0 : (m.rate != null ? Number(m.rate) : null),
         free: m.free === true,
         badge: "",
         desc: [m.context_length ? ("上下文 " + m.context_length) : "", Array.isArray(m.modalities?.input) ? ("输入 " + m.modalities.input.join("/")) : ""].filter(Boolean).join(" · "),
@@ -729,7 +746,11 @@ async function platformModels() {
   const npmBin = join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "npm", "node_modules");
   const runCliJson = (entry: string, args: string[]) => new Promise<any>((resolve, reject) => {
     execFile(process.execPath, [entry, ...args], { windowsHide: true, timeout: 30000, maxBuffer: 1024 * 1024 }, (error: any, stdout: string, stderr: string) => {
-      if (error) reject(new Error(error.message + (stderr ? "：" + String(stderr).slice(0, 120) : ""))); else resolve(JSON.parse(String(stdout || "{}")));
+      const txt = String(stdout || "").trim();
+      if (txt.startsWith("{") && txt.endsWith("}")) {
+        try { resolve(JSON.parse(txt)); return; } catch {}
+      }
+      if (error) reject(new Error(error.message + (stderr ? "：" + String(stderr).slice(0, 120) : ""))); else resolve(JSON.parse(txt || "{}"));
     });
   });
   // Qoder CN：qoc 内置调用；模型清单接口按免费档可能返回空
@@ -743,7 +764,7 @@ async function platformModels() {
         id: String(m.id || ""), name: m.displayName || m.id || "", credits: "", free: false, badge: "",
         desc: "", modality: "", available: true, reason: ""
       }));
-      if (!qd.rows.length) qd.error = "模型清单解析出 0 个（免费档或上游响应变化）";
+      if (!qd.rows.length) qd.error = "没有可用模型（免费档 / 未开通，上游返回空清单）";
     } catch (e: any) {
       const msg = String(e?.message || e);
       qd.error = /解析出 0 个模型/.test(msg) ? "模型清单解析出 0 个模型（免费档或上游响应变化）" : ("qoc models 没跑到：" + msg.slice(0, 160));
@@ -771,6 +792,13 @@ async function platformModels() {
           available: avail, reason: state || ""
         };
       });
+      const seen = new Set(mm.rows.map((r: any) => String(r.id)));
+      for (const [k, v] of Object.entries<any>(mr.ok && mr.body?.model_display ? mr.body.model_display : {})) {
+        const id = String(k).replace(/^minimax\//, "");
+        if (seen.has(id)) continue;
+        const state = String(v?.access_state || "");
+        mm.rows.push({ id, name: id, credits: state === "available" ? "可选" : (state ? "需订阅" : ""), free: state === "available", badge: "", desc: "mmcode 模型清单里没列，但订阅权限表里有它", modality: "", available: state ? state === "available" : null, reason: state });
+      }
       if (!mm.rows.length) mm.error = "模型清单是空的";
     } catch (e: any) {
       mm.error = "读 MiniMax 模型清单失败：" + String(e?.message || e).slice(0, 160);
@@ -779,11 +807,11 @@ async function platformModels() {
   out.push(mm);
   return { at: Date.now(), accounts: out };
 }
-async function platformUsage() {
+async function platformUsage(cachedQwen?: any) {
   const out: any[] = [];
-  // 千问办公：只有余额，没有按天明细接口
+  // 千问办公：只有余额，没有按天明细接口。余额优先用积分页那份快照（同一刻的数，别再打一次上游读出另一个值）
   const qw: any = { id: "qwenwork", label: "千问办公", sub: "QwenWork", ok: false, error: "" };
-  const qwc: any = await fetchQwenworkCredits();
+  const qwc: any = cachedQwen && cachedQwen.ok ? cachedQwen : await fetchQwenworkCredits();
   if (qwc.ok) {
     qw.ok = true;
     qw.remaining = qwc.remaining;
@@ -851,11 +879,21 @@ function readJson(path: string, fallback: any) {
 function writeJson(path: string, value: any) {
   try {
     mkdirSync(DATA, { recursive: true });
-    writeFileSync(path, JSON.stringify(value, null, 2), "utf8");
+    // 先写临时文件再改名：半截写入（崩溃/并发）不会把 config.json、history.json 这种整份打坏
+    const tmp = path + "." + process.pid + ".tmp";
+    writeFileSync(tmp, JSON.stringify(value, null, 2), "utf8");
+    renameSync(tmp, path);
     return true;
   } catch {
     return false;
   }
+}
+function leftSpan(ms: number): string {
+  if (!(ms > 0)) return "已到期";
+  const d = Math.floor(ms / 86400000), h = Math.floor((ms % 86400000) / 3600000), m = Math.floor((ms % 3600000) / 60000);
+  if (d > 0) return h > 0 ? `${d} 天 ${h} 小时` : `${d} 天`;
+  if (h > 0) return m > 0 ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+  return `${Math.max(1, m)} 分钟`;
 }
 const round2 = (n: number) => Math.round(Number(n) * 100) / 100;
 
@@ -972,6 +1010,9 @@ function headers(token: string, uid: string, kind = "cn"): Record<string, string
     "x-user-id": uid
   };
 }
+function shortHome(p: string) {
+  return String(p || "").replace(/^[A-Za-z]:\\Users\\[^\\]+\\/i, "~\\");
+}
 function fmtTime(value: any) {
   if (value === null || value === undefined || value === "") return "";
   const ms = typeof value === "number" ? value : Date.parse(String(value).replace(" ", "T") + (String(value).includes("+") ? "" : "+08:00"));
@@ -996,8 +1037,10 @@ function expireMs(pkg: any) {
 
 /** 反代端口：号 1 是 8786，号 2 是 8787，之后顺排；8788 是 MiniMax 反代 waygate-mmcode 的默认端口，必须跳过（号 3 = 8789）。国际版固定 8377，不占这一段 */
 function accountPort(index: number) {
-  const p = BASE_PORT + Math.max(0, index);
-  return p >= MMCODE_PORT ? p + 1 : p;
+  let p = BASE_PORT + Math.max(0, index);
+  // 8788 是 MiniMax（mmcode）、8789 是 Qoder（qoc）的默认端口，国内号顺排时跳过它们
+  while (p === MMCODE_PORT || p === QODER_PORT) p++;
+  return p;
 }
 function portOf(account: any, index: number) {
   const p = Number(account?.port);
@@ -1064,7 +1107,7 @@ async function fetchAccount(account: any, index: number) {
   out.uid = uid;
   out.domain = cred.domain || (intl ? "workbuddy.ai" : "");
   out.tokenExpiresAt = cred.expiresAt ? fmtTime(cred.expiresAt) : "";
-  out.tokenExpiresInHours = cred.expiresAt ? Math.max(0, Math.round((cred.expiresAt - Date.now()) / 3600000)) : null;
+  out.tokenExpiresInHours = cred.expiresAt ? Math.max(0, (cred.expiresAt - Date.now()) / 3600000) : null;
   try {
     const res = await fetch(intl ? API_INTL : API, { method: "POST", headers: headers(String(cred.accessToken), uid, intl ? "intl" : "cn"), body: "{}", signal: AbortSignal.timeout(20000) });
     const text = await res.text();
@@ -1427,7 +1470,7 @@ function psRun(script: string) {
   });
 }
 
-type PortOwner = { pid: number; name: string; cmd: string; isWb: boolean; isMm?: boolean; unknown?: boolean };
+type PortOwner = { pid: number; name: string; cmd: string; isWb: boolean; isMm?: boolean; isQoder?: boolean; unknown?: boolean };
 
 /** 查端口被谁占着；没人听返回 null。isWb 看命令行里有没有 waygate */
 async function portOwner(port: number): Promise<PortOwner | null> {
@@ -1445,9 +1488,11 @@ async function portOwner(port: number): Promise<PortOwner | null> {
     if (!j.live) return null;
     const cmd = String(j.cmd || "");
     const isMm = /waygate-mmcode/i.test(cmd);
-    // waygate-mmcode 的命令行里也有 waygate，先把 mmcode 排掉，否则 MiniMax 反代会被当成某个号的 wb 反代
-    const isWb = !isMm && /waygate|wb-proxy/i.test(cmd);
-    return { pid: Number(j.pid) || 0, name: String(j.name || ""), cmd, isWb, isMm };
+    const isQoder = /waygate-qoder/i.test(cmd);
+    // waygate-mmcode / waygate-qoder 的命令行里也有 waygate，先把它们排掉，
+    // 否则 MiniMax、Qoder 的反代会被当成某个号的 wb 反代（端口一样时就以为「已在线」，点停也停错）
+    const isWb = !isMm && !isQoder && /waygate|wb-proxy/i.test(cmd);
+    return { pid: Number(j.pid) || 0, name: String(j.name || ""), cmd, isWb, isMm, isQoder };
   } catch {
     return { pid: 0, name: "", cmd: "", isWb: false, unknown: true };
   }
@@ -1470,14 +1515,14 @@ async function startRelay(account: any, index: number) {
     setRelayIntent(account.id, true);
     return { ok: true, port, online: true, already: true };
   }
-  if (owner) return { ok: false, port, error: "端口 " + port + " 被 " + (owner.name || "别的程序") + "（PID " + owner.pid + "）占着，" + (owner.isMm ? "是 MiniMax 反代 waygate-mmcode，不是这个号的 wb 反代" : "不是 wb") + "，没动它" };
+  if (owner) return { ok: false, port, error: "端口 " + port + " 被 " + (owner.name || "别的程序") + "（PID " + owner.pid + "）占着，" + (owner.isMm ? "是 MiniMax 反代 waygate-mmcode，不是这个号的 wb 反代" : owner.isQoder ? "是 Qoder 反代 waygate-qoder，不是这个号的 wb 反代" : "不是 wb") + "，没动它" };
   const home = accountHome(account);
   const intl = isIntl(account);
   if (!intl && (!home || !existsSync(home))) return { ok: false, port, error: "找不到这个号的 waygate 目录（" + (home || "空") + "）" };
   const { log } = intl
     ? spawnNode([intlScript("wb-proxy.mjs"), "serve", "--port", String(port)], intlEnv(account), "relay-" + port, false, true)
     : spawnWb(["--port", String(port), "--verbose"], home, "relay-" + port, false, true);
-  for (let i = 0; i < 24; i++) {
+  for (let i = 0; i < 40; i++) {
     await sleep(250);
     if (await probePort(port)) {
       setRelayIntent(account.id, true);
@@ -1756,7 +1801,8 @@ async function startLogin(account: any) {
   return { ok: false, running: started.child.exitCode === null, url: run.url, error: "没从 wb login 的日志里抓到授权链接", log: tailLog(started.log, 12) };
 }
 // ── 其他平台登录（千问办公 / Qoder / MiniMax），复用 startLogin 的 LOGIN_FILE 与日志 ──
-const MAGPIE_EXE = join("G:", "麻雀", "magpie", "magpie.exe");
+const MAGPIE_EXE = [process.env.MAGPIE_EXE, join("D:", "Magpie", "magpie.exe"), join("G:", "麻雀", "magpie", "magpie.exe")].filter(Boolean).find((p) => existsSync(p))
+  || process.env.MAGPIE_EXE || join("D:", "Magpie", "magpie.exe");
 function platformLoginSpec(id: string): { args: string[]; command?: string; cred: string; ttl?: number } | null {
   const npmBin = join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "npm", "node_modules");
   if (id === "qwenwork") return { args: ["plugin", "login", "qwenwork", "--no-open"], command: MAGPIE_EXE, cred: QWENWORK_AUTH_FILE };
@@ -1908,6 +1954,7 @@ async function accountsOverview() {
       id: a.id,
       label: a.label,
       home: a.home,
+      homeShort: shortHome(a.home),
       credentialPath: a.credentialPath,
       port,
       hasCred: existsSync(a.credentialPath),
@@ -1922,7 +1969,7 @@ async function accountsOverview() {
         info.uid = c.uid || (isIntl(a) ? jwtUid(String(c.accessToken || "")) : "");
         info.domain = c.domain || "";
         info.tokenExpiresAt = c.expiresAt ? fmtTime(c.expiresAt) : "";
-        info.tokenExpiresInHours = c.expiresAt ? Math.round((c.expiresAt - Date.now()) / 3600000) : null;
+        info.tokenExpiresInHours = c.expiresAt ? (c.expiresAt - Date.now()) / 3600000 : null;
       } catch {}
     }
     const lg = logins[a.id];
@@ -2160,7 +2207,9 @@ async function fetchUsageDay(base: string, hdrs: Record<string, string>, day: st
     const d = j?.data || {};
     const list = Array.isArray(d.data) ? d.data : [];
     rows.push(...list);
-    const total = Number(d.total) || rows.length;
+    const totalRaw = Number(d.total);
+    // 上游没回 total 时别拿 rows.length 当总数——那会一页 500 就提前停，把后面几页静默漏掉
+    const total = Number.isFinite(totalRaw) && totalRaw > 0 ? totalRaw : Infinity;
     if (list.length < 500 || rows.length >= total) break;
   }
   return rows;
@@ -2193,6 +2242,7 @@ async function computeUsageAccount(account: any): Promise<any> {
       continue;
     }
     let credit = 0;
+    const dayModels = new Map<string, { credit: number; requests: number }>();
     for (const r of rows) {
       const c = Number(r?.credit ?? 0) || 0;
       credit += c;
@@ -2201,8 +2251,13 @@ async function computeUsageAccount(account: any): Promise<any> {
       cur.credit += c;
       cur.requests++;
       byModel.set(m, cur);
+      const dc = dayModels.get(m) || { credit: 0, requests: 0 };
+      dc.credit += c;
+      dc.requests++;
+      dayModels.set(m, dc);
     }
-    days.push({ date: key, credit: round2(credit), requests: rows.length });
+    days.push({ date: key, credit: round2(credit), requests: rows.length,
+      models: [...dayModels.entries()].map(([model, v]) => ({ model, credit: round2(v.credit), requests: v.requests })).sort((a, b) => b.credit - a.credit || b.requests - a.requests) });
     if (i === 0) out.today = { credit: round2(credit), requests: rows.length };
   }
   out.days = days;
@@ -2230,7 +2285,7 @@ async function usageOverview(force = false) {
   const ids = new Set(list.map((a: any) => String(a.id)));
   for (const k of Object.keys(store)) if (!ids.has(k)) { delete store[k]; changed = true; }
   if (changed) writeJson(USAGE_FILE, store);
-  return { at: Date.now(), ttlMs: USAGE_TTL, accounts: out, platforms: await platformUsage() };
+  return { at: Date.now(), ttlMs: USAGE_TTL, accounts: out, platforms: await platformUsage(typeof qwenSnapshot !== "undefined" ? qwenSnapshot : undefined) };
 }
 
 function renderPage() {
@@ -2246,7 +2301,10 @@ function renderPage() {
 .tabs button{padding:5px 16px;border-radius:8px 8px 0 0;background:var(--card)}
 .tabs button.on{border-color:var(--accent);color:var(--accent);font-weight:600}
 .rowbtns{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
-#accList{grid-template-columns:repeat(auto-fill,minmax(430px,660px))}
+#accList{grid-template-columns:repeat(auto-fill,minmax(min(430px,100%),1fr));align-items:stretch}
+#accList>.card{display:flex;flex-direction:column}
+#accList>.card>.rowbtns{margin-top:auto}
+#accList>.card>.rowbtns~.rowbtns{margin-top:10px}
 .accnew{display:flex;align-items:stretch;gap:0}
 .pfx{font:12px/1.6 ui-monospace,Consolas,monospace;color:var(--muted);background:var(--soft);border:1px solid var(--line);border-right:0;border-radius:6px 0 0 6px;padding:4px 7px;user-select:none}
 .seg{display:flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
@@ -2349,9 +2407,9 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
 #viewCredits .summary .sv.sm{font-size:13px;font-weight:600}
 #viewCredits .summary .sv .up{color:var(--ok)}
 #viewCredits .summary .sv .down{color:var(--warn)}
-#viewCredits .grid{grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:16px;align-items:start}
+#viewCredits .grid{grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:16px;align-items:stretch}
 #viewCredits .grid>*{min-width:0}
-#viewCredits .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow)}
+#viewCredits .card{display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow)}
 #viewCredits .card.low{border-color:color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warn) 4%,var(--card))}
 #viewCredits .card.muted{background:var(--soft);border-style:dashed;box-shadow:none;text-align:center;padding:22px 16px;font-size:13px}
 #viewCredits .card.err{border-color:color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warn) 6%,var(--card));box-shadow:none;color:var(--warn);font-size:13px;padding:16px 18px}
@@ -2374,7 +2432,10 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
 #viewCredits .pkg{background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 55%,transparent);border-radius:10px;padding:8px 10px}
 #viewCredits .bar{height:5px;margin:6px 0 5px}
 #viewCredits .pkg .v b{font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
-#viewCredits .rowbtns{margin-top:12px;padding-top:10px;border-top:1px dashed var(--line)}
+#viewCredits .rowbtns{margin-top:auto;padding-top:10px;border-top:1px dashed var(--line)}
+#viewCredits .card>*:not(.rowbtns)+.rowbtns{margin-top:14px}
+#viewCredits .pkgs.one{grid-template-columns:1fr}
+#viewCredits .pkgs.one .pkg .n{min-height:0}
 #viewCredits #platforms .card{border-left:3px solid color-mix(in srgb,var(--accent) 65%,var(--line));background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 5%,var(--card)),var(--card) 66px)}
 #viewCredits #platforms .card.low{border-left-color:color-mix(in srgb,var(--warn) 65%,var(--line))}
 #viewCredits #platforms .head{border-bottom-style:dashed;border-bottom-color:color-mix(in srgb,var(--accent) 28%,var(--line))}
@@ -2414,7 +2475,7 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
 #viewUsage .ulist::-webkit-scrollbar{width:6px}
 #viewUsage .ulist::-webkit-scrollbar-thumb{background:var(--line);border-radius:999px}
 #viewUsage .uchart{display:flex;align-items:flex-end;gap:6px;height:56px;margin:10px 0 4px;padding:6px 8px;background:var(--soft);border:1px solid color-mix(in srgb,var(--line) 55%,transparent);border-radius:10px}
-#viewUsage .ubar{flex:1;display:flex;align-items:flex-end;height:44px;background:color-mix(in srgb,var(--track) 70%,transparent);border-radius:5px;overflow:hidden}
+#viewUsage .ubar{flex:1;display:flex;align-items:flex-end;height:44px;background:color-mix(in srgb,var(--track) 70%,transparent);border-radius:5px;overflow:visible}
 #viewUsage .ubar i{display:block;width:100%;background:var(--accent);border-radius:5px}
 #viewUsage .udays{display:flex;gap:6px;padding:0 8px}
 #viewUsage .udays span{flex:1;text-align:center;font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}
@@ -2426,6 +2487,21 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
 #viewUsage .urow .uv b{color:var(--fg);font-weight:700}
 #viewUsage .urow.z{opacity:.55}
 #viewUsage .urow.z .ub i{background:var(--muted)}
+#viewUsage .ubar{position:relative;cursor:help;outline:none}
+#viewUsage .ubar .utip{display:none;position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);z-index:60;min-width:200px;max-width:300px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);box-shadow:0 8px 22px rgba(0,0,0,.18);font-size:11px;line-height:1.6;text-align:left;white-space:normal;pointer-events:none}
+#viewUsage .ubar:hover .utip,#viewUsage .ubar:focus .utip{display:block}
+#viewUsage .ubar:first-child .utip{left:0;transform:none}
+#viewUsage .ubar:last-child .utip{left:auto;right:0;transform:none}
+#viewUsage .utip .tm{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-weight:400}
+#viewUsage .utip .tm span:first-child{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#viewUsage .utip .tm span:last-child{flex:0 0 auto;white-space:nowrap;font-variant-numeric:tabular-nums}
+#viewUsage .utip .tm b,#viewUsage .utip>b{color:var(--fg);font-weight:700}
+#viewUsage .usum .sitem{position:relative}
+#viewUsage .usum .sitem .utip{display:none;position:absolute;top:calc(100% + 6px);left:50%;transform:translateX(-50%);z-index:60;min-width:170px;max-width:260px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);box-shadow:0 8px 22px rgba(0,0,0,.18);font-size:11px;line-height:1.6;text-align:left;font-weight:400;white-space:normal;cursor:default;pointer-events:none}
+#viewUsage .usum .sitem:hover .utip,#viewUsage .usum .sitem:focus .utip{display:block}
+#viewUsage .usum .sitem:first-child .utip{left:0;transform:none}
+#viewUsage .usum .sitem:last-child .utip{left:auto;right:0;transform:none}
+#viewCredits .pkg .m{white-space:normal;line-height:1.45}
 #viewUsage .uzero{margin-top:8px}
 #viewUsage .uzero summary{cursor:pointer;font-size:11px;color:var(--muted);padding:4px 2px;user-select:none}
 #viewUsage .uzero summary:hover{color:var(--accent)}
@@ -2496,6 +2572,16 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
   #viewCredits .big{font-size:23px}
 }
 @media(max-width:760px){.grid{grid-template-columns:1fr}#accList{grid-template-columns:1fr}.urow .un{width:110px}.urow .uv{width:92px}.mlist{grid-template-columns:1fr}}
+.tokban{position:relative;display:inline-flex;align-items:center;margin-top:0;padding:1px 8px;border:1px solid color-mix(in srgb,var(--warn) 55%,transparent);border-radius:999px;background:color-mix(in srgb,var(--warn) 8%,transparent);color:var(--warn);font-size:11px;font-weight:600;line-height:1.75;cursor:help;white-space:nowrap;outline:none;user-select:none}
+.tokban::after{content:'';position:absolute;left:0;right:0;top:100%;height:9px}
+.tokban .toktip{display:none;position:absolute;left:0;top:calc(100% + 8px);z-index:50;width:340px;max-width:min(340px,72vw);white-space:normal;padding:9px 11px;border:1px solid var(--warn);border-left:4px solid var(--warn);border-radius:8px;background:var(--card);color:var(--warn);font-size:12px;font-weight:400;line-height:1.65;box-shadow:0 8px 22px rgba(0,0,0,.18);text-align:left}
+.tokban .toktip b{font-weight:700}
+.tokban:hover .toktip,.tokban:focus .toktip{display:block}
+.rowbtns .lbl{margin-left:auto;display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px}
+#ciStamp{display:block;white-space:normal;line-height:1.6}#ciRow{padding:7px 14px;margin-top:8px;background:var(--soft);border:1px solid var(--line);border-radius:10px;font-size:12px;color:var(--muted)}
+#ciRow .on{color:var(--ok)}#ciRow .off{color:var(--warn)}
+.msec{margin:9px 0 2px;font-size:11px;font-weight:600;color:var(--muted)}
+#viewModels .mlist{grid-template-columns:repeat(auto-fill,minmax(min(250px,100%),1fr))}
 </style></head><body>
 <div class="wrap">
 <div class="tabs"><button data-tab="credits" class="on">积分</button><button data-tab="accounts">账号</button><button data-tab="models">模型</button><button data-tab="usage">消耗</button><a class="tab link" data-wl-hash="plugin:buddy-credits%2Fsubagent" href="/#plugin:buddy-credits%2Fsubagent" target="_top" style="text-decoration:none;display:inline-flex;align-items:center">子代理 →</a></div>
@@ -2504,7 +2590,6 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
   <span class="tools"><button id="refresh" class="btn-primary">刷新</button><button id="checkin" class="btn-primary">签到（全部）</button></span>
   <span class="vsep"></span>
   <span class="tools"><button id="startAll">启动反代</button><button id="stopAll">停止反代</button></span>
-  <span id="ciStamp" class="stamp ci"></span>
   <span class="grow"></span>
   <span class="thr">提醒线 <input id="thr" type="number" min="0" step="50" title="总分低于这个数就在页面上变红"> 分 <button id="thrSave">存</button></span>
   <span class="vsep"></span>
@@ -2515,6 +2600,7 @@ button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
   <span id="autoStamp" class="stamp"></span>
   <span class="grow"></span>
 </div>
+<div id="ciRow"><span id="ciStamp"></span></div>
 <div id="banner" class="banner"></div>
 <div id="summary" class="summary"></div>
 <div id="platforms" class="grid" style="margin-bottom:14px"></div>
@@ -2570,11 +2656,43 @@ function syncWlLinks() {
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const rnd = (n) => Math.round(Number(n) * 100) / 100;
 const fmt = (n) => Number(n) >= 10000 ? (Math.round(Number(n) / 100) / 100) + ' 万' : String(rnd(n));
+const leftStr = (h) => {
+  if (h == null) return '';
+  const mins = Math.max(0, Math.round(Number(h) * 60));
+  const d = Math.floor(mins / 1440), hr = Math.floor((mins % 1440) / 60), mi = mins % 60;
+  if (d > 0) return '还剩 ' + d + ' 天' + (hr > 0 ? ' ' + hr + ' 小时' : '');
+  if (hr > 0) return '还剩 ' + hr + ' 小时' + (mi > 0 ? ' ' + mi + ' 分钟' : '');
+  return '还剩 ' + Math.max(1, mi) + ' 分钟';
+};
 // j.platforms 有两种形态：数组（models/usage/accounts 接口）或带 accounts 的对象
 function platList(p){ return Array.isArray(p) ? p : (p && Array.isArray(p.accounts) ? p.accounts : []); }
 // 稳定排序：rank 小的排前面，同 rank 保持原来的相对顺序
 function stableSort(list, rank){
   return (list || []).map((v, i) => ({ v, i })).sort((a, b) => (rank(a.v) - rank(b.v)) || (a.i - b.i)).map((x) => x.v);
+}
+function checkinSummary(j){
+  const bits = [];
+  for (const a of (j.accounts || [])) {
+    const c = a.checkin || null;
+    if (!c || !c.ok) continue;
+    const who = a.nickname || (a.kind === 'intl' && a.uid ? '国际版 ' + String(a.uid).slice(0, 8) : a.label);
+    bits.push(who + ' <span class="' + (c.todayCheckedIn ? 'on' : 'off') + '">' + (c.todayCheckedIn ? '已签' : '未签') + '</span>' + (c.streak ? '（连 ' + c.streak + ' 天）' : ''));
+  }
+  const mm = j.minimax && j.minimax.ok ? (j.minimax.checkin || {}) : null;
+  if (mm && mm.ok) bits.push('MiniMax <span class="' + (mm.todayChecked ? 'on' : 'off') + '">' + (mm.todayChecked ? '已签' : '未签') + '</span>');
+  const qd = j.qoder && j.qoder.ok ? (j.qoder.checkin || {}) : null;
+  if (qd && qd.ok) bits.push('Qoder <span class="' + (qd.todayChecked ? 'on' : 'off') + '">' + (qd.status === 'none' ? '无活动' : (qd.todayChecked ? '已签' : '未签')) + '</span>');
+  const qw = j.qwenwork && j.qwenwork.ok ? (j.qwenwork.checkin || {}) : null;
+  if (qw && !qw.ok && qw.status === 'unavailable') bits.push('千问 签到未开放');
+  return bits.length ? '签到 · ' + bits.join('　·　') : '签到状态读不到';
+}
+function leftPrecise(ms){
+  const v = Number(ms);
+  if (!(v > 0)) return '已到期';
+  const d = Math.floor(v / 86400000), h = Math.floor((v % 86400000) / 3600000), mi = Math.floor((v % 3600000) / 60000);
+  if (d > 0) return h > 0 ? d + ' 天 ' + h + ' 小时' : d + ' 天';
+  if (h > 0) return mi > 0 ? h + ' 小时 ' + mi + ' 分钟' : h + ' 小时';
+  return Math.max(1, mi) + ' 分钟';
 }
 function delta(n){
   const v = rnd(n);
@@ -2604,10 +2722,14 @@ function spark(samples){
     + '<path d="' + line + '" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>'
     + '<div class="muted">近 ' + span2 + '：<span class="' + d.cls + '">' + d.text + '</span> 分（' + rnd(first) + ' → ' + rnd(last) + '）</div></div>';
 }
+function tokBadge(detail){
+  return '<span class="tokban" tabindex="0" role="note" aria-label="' + esc(detail) + '">⚠ 令牌提示<span class="toktip">' + esc(detail) + '</span></span>';
+}
 function pkgHtml(p){
-  const soon = typeof p.daysLeft === 'number' && p.daysLeft <= 7;
+  const msLeft = typeof p.expireMs === 'number' && p.expireMs ? (p.expireMs - Date.now()) : null;
+  const soon = msLeft != null ? (msLeft > 0 && msLeft <= 7 * 86400000) : (typeof p.daysLeft === 'number' && p.daysLeft <= 7);
   const pct = Math.max(2, Math.min(100, Math.round((Number(p.share) || 0) * 100)));
-  const due = typeof p.daysLeft === 'number' ? (p.daysLeft <= 0 ? '已到期' : '剩 ' + p.daysLeft + ' 天') : '到期未知';
+  const due = msLeft != null ? (msLeft <= 0 ? '已到期' : '还剩 ' + leftPrecise(msLeft)) : (typeof p.daysLeft === 'number' ? (p.daysLeft <= 0 ? '已到期' : '还剩 ' + p.daysLeft + ' 天') : '到期未知');
   const short = String(p.name || '').replace('Buddy AI', '').trim() || p.name;
   return '<div class="pkg' + (soon ? ' soon' : '') + '" title="' + esc(p.name) + '">'
     + '<div class="r1"><span class="n">' + esc(short) + '</span><span class="v"><b>' + esc(p.remain) + '</b> 分</span></div>'
@@ -2622,22 +2744,25 @@ function card(a, threshold){
   if (!a.loggedIn) return '<div class="card acct low"><div class="head"><span class="name">' + title + '</span>' + sub + relay + '</div><div class="err">' + esc(a.error || '未登录') + '</div></div>';
   const low = typeof a.total === 'number' && a.total < threshold;
   const pkgs = (a.packages || []).map(pkgHtml).join('') || '<div class="empty">这个号当下没有剩余积分包。</div>';
+  const pkgCls = (a.packages || []).length === 1 ? 'pkgs one' : 'pkgs';
   return '<div class="card acct' + (low ? ' low' : '') + '">'
     + '<div class="head"><span class="name">' + title + '</span>' + sub + relay + '</div>'
     + (a.error ? '<div class="err">' + esc(a.error) + '</div>' : '')
     + '<div class="cbal"><div class="big">' + fmt(a.total ?? 0) + '<small>可用积分</small></div>'
     + (low ? '<div class="low">低于提醒线 ' + threshold + ' 分</div>' : '') + '</div>'
-    + '<div class="muted cmeta">登录态到期：' + esc(a.tokenExpiresAt || '未知') + (a.tokenExpiresInHours != null ? '（剩 ' + a.tokenExpiresInHours + ' 小时）' : '') + '</div>'
+    + '<div class="muted cmeta">登录态到期：' + esc(a.tokenExpiresAt || '未知') + (a.tokenExpiresInHours != null ? '（' + leftStr(a.tokenExpiresInHours) + '）' : '') + '</div>'
+    + (a.checkin && a.checkin.ok ? '<div class="muted cmeta">签到：' + (a.checkin.todayCheckedIn ? '今日已签' : '今日未签') + ' · 连续 ' + (a.checkin.streak ?? 0) + ' 天</div>' : '')
     + spark(a.samples)
-    + '<div class="pkgs">' + pkgs + '</div></div>';
+    + '<div class="' + pkgCls + '">' + pkgs + '</div></div>';
 }
 function summaryHtml(s){
   if (!s) return '';
   const t = delta(s.todayUsage), w = delta(s.weekUsage);
   const item = (label, value) => '<div class="sitem"><span class="sl">' + label + '</span><b class="sv">' + value + '</b></div>';
   const parts = [item('合计', fmt(s.grandTotal != null ? s.grandTotal : s.total) + ' 分')];
-  if (s.platforms && s.platforms.length) {
-    parts.push('<div class="sitem"><span class="sl">含</span><b class="sv sm">' + s.platforms.map((p) => esc(p.name) + ' ' + fmt(p.remaining)).join(' · ') + '</b></div>');
+  const plats = (s.platforms || []).filter((p) => Number(p.remaining) > 0);
+  if (plats.length) {
+    parts.push('<div class="sitem"><span class="sl">含</span><b class="sv sm">' + plats.map((p) => esc(p.name) + ' ' + fmt(p.remaining)).join(' · ') + '</b></div>');
   }
   parts.push(item('账号', s.loggedIn + ' 个号 · ' + s.pkgCount + ' 个积分包'),
     item('今日', '<span class="' + t.cls + '">' + t.text + '</span>'),
@@ -2653,11 +2778,12 @@ function barHtml(remaining, total) {
 function platformCard(o) {
   const pill = o.pill ? '<span class="pill ' + (o.pillOn ? 'on' : 'off') + '">' + esc(o.pill) + '</span>' : '';
   const pkgs = (o.packages || []).map(pkgHtml).join('') || (o.emptyPkgs ? '<div class="empty">' + esc(o.emptyPkgs) + '</div>' : '');
+  const pkgCls = (o.packages || []).length === 1 ? 'pkgs one' : 'pkgs';
   return '<div class="card' + (o.low ? ' low' : '') + '">'
     + '<div class="head"><span class="name">' + esc(o.name) + '</span><span class="sub">' + esc(o.sub || '') + '</span>' + pill + '</div>'
     + '<div class="cbal"><div class="big">' + esc(o.remaining) + '<small>可用积分</small></div></div>'
     + (o.lines || []).filter(Boolean).map((l) => '<div class="muted cmeta">' + l + '</div>').join('')
-    + (pkgs ? '<div class="pkgs">' + pkgs + '</div>' : '')
+    + (pkgs ? '<div class="' + pkgCls + '">' + pkgs + '</div>' : '')
     + (o.foot || '')
     + '</div>';
 }
@@ -2669,9 +2795,9 @@ function qwenworkHtml(q, tk, run){
   const refresh = q.refreshAt ? new Date(q.refreshAt).toLocaleString() : '未知';
   const qw = (q.remaining != null) ? fmt(q.remaining) : '—';
   const tokExp = q.tokenExpiresAt ? new Date(q.tokenExpiresAt).toLocaleString() : '';
-  const tokHours = q.tokenExpiresAt ? Math.round((q.tokenExpiresAt - Date.now()) / 3600000) : null;
+  const tokHours = q.tokenExpiresAt ? (q.tokenExpiresAt - Date.now()) / 3600000 : null;
   const packages = q.remaining != null ? [{
-    name: (q.plan || '千问办公') + ' 积分包', remain: qw, share: 1, expireAt: refresh, daysLeft: q.refreshAt ? Math.max(0, Math.ceil((new Date(q.refreshAt).getTime() - Date.now()) / 86400000)) : null
+    name: (q.plan || '千问办公') + ' 积分包', remain: qw, share: 1, expireAt: refresh, expireMs: q.refreshAt ? new Date(q.refreshAt).getTime() : null, daysLeft: q.refreshAt ? Math.max(0, Math.ceil((new Date(q.refreshAt).getTime() - Date.now()) / 86400000)) : null
   }] : [];
   const useTask = tk && tk.ok && tk.limit != null;
   const line = useTask
@@ -2688,7 +2814,7 @@ function qwenworkHtml(q, tk, run){
     remaining: qw, low: q.remaining != null && q.remaining <= 0,
     pill: useTask ? ('任务 ' + tk.used + '/' + tk.limit) : st, pillOn: useTask ? (tk.remaining <= 0) : !!(ci.ok && ci.todayChecked),
     lines: [
-      tokExp ? '令牌到期：' + esc(tokExp) + (tokHours != null ? '（剩 ' + tokHours + ' 小时）' : '') + ' · ' + (q.canRefresh ? '有刷新令牌，自动续期' : '没有刷新令牌，过期要重登') : '',
+      tokExp ? '令牌到期：' + esc(tokExp) + (tokHours != null ? '（' + leftStr(tokHours) + '）' : '') + ' · ' + (q.canRefresh ? '有刷新令牌，自动续期' : '没有刷新令牌，过期要重登') : '',
       line,
       '签到：' + esc(st) + (ci.ok && ci.rewardCredits != null ? ' · 今日 ' + ci.rewardCredits + ' 分' : '') + (ci.ok && ci.streak != null ? ' · 连续 ' + ci.streak + ' 天' : '')
     ],
@@ -2703,7 +2829,7 @@ function qoderHtml(q){
   const ci = q.checkin || {};
   const st = ci.ok ? (ci.todayChecked ? (ci.status === 'none' ? '当前没有可领取的活动' : '今日已签') : '今日未签') : '签到状态读不到';
   const tokExp = q.tokenExpiresAt ? new Date(q.tokenExpiresAt).toLocaleString() : '';
-  const tokHours = q.tokenExpiresAt ? Math.round((q.tokenExpiresAt - Date.now()) / 3600000) : null;
+  const tokHours = q.tokenExpiresAt ? (q.tokenExpiresAt - Date.now()) / 3600000 : null;
   const neverExp = q.expiresAt && q.expiresAt > 4102444800000;
   const due = neverExp ? '不过期' : (q.expiresAt ? new Date(q.expiresAt).toLocaleString() : '未知');
   const packages = [];
@@ -2714,17 +2840,19 @@ function qoderHtml(q){
     packages.push({ name: '资源包积分', remain: fmt(addOnRemain), share: addOnTotal > 0 ? addOnRemain / (planRemain + addOnRemain || 1) : 1, expireAt: due, daysLeft: null });
     if (Number(q.total) > 0) packages[0].share = planRemain / (planRemain + addOnRemain || 1);
   }
+  const planTotal = Number(q.total || 0) + Number(q.addOnTotal || 0);
+  const noQuota = planTotal <= 0;
   return platformCard({
     name: 'Qoder', sub: (q.plan || 'Qoder CN') + (q.user ? ' · ' + q.user : ''),
     remaining: fmt(q.remaining ?? 0),
-    low: q.quotaExceeded === true,
-    pill: q.quotaExceeded ? '额度已用尽' : st, pillOn: q.quotaExceeded ? false : !!(ci.ok && ci.todayChecked),
+    low: !noQuota && q.quotaExceeded === true,
+    pill: noQuota ? (q.plan === '免费' ? '免费档 · 无额度' : '没有额度') : (q.quotaExceeded ? '额度已用尽' : st), pillOn: noQuota ? false : (q.quotaExceeded ? false : !!(ci.ok && ci.todayChecked)),
     lines: [
-      tokExp ? '令牌到期：' + esc(tokExp) + (tokHours != null ? '（剩 ' + tokHours + ' 小时）' : '') + ' · ' + (q.canRefresh ? '有刷新令牌，自动续期' : '没有刷新令牌，过期要重登') : '',
+      tokExp ? '令牌到期：' + esc(tokExp) + (tokHours != null ? '（' + leftStr(tokHours) + '）' : '') + ' · ' + (q.canRefresh ? '有刷新令牌，自动续期' : '没有刷新令牌，过期要重登') : '',
       '签到：' + esc(st)
     ],
     packages,
-    emptyPkgs: '这个号当下没有剩余积分包。',
+    emptyPkgs: noQuota ? '这个号没开通过套餐，没有可用的积分包。' : '这个号当下没有剩余积分包。',
     btnId: 'qocCheckin', btnText: 'Qoder 签到', stampId: 'qocStamp'
   });
 }
@@ -2746,22 +2874,24 @@ function minimaxHtml(m, relay){
     const expired = g.expireAt && g.expireAt < now;
     const label = g.granted === 400 ? '签到积分包' : ('积分包 #' + (i + 1));
     const left = g.remaining > 0 ? fmt(g.remaining) : (expired ? 0 : fmt(g.remaining));
-    return { name: label, remain: left, share: g.granted > 0 ? g.remaining / g.granted : 0, expireAt: exp || '未知', daysLeft: days };
+    return { name: label, remain: left, share: g.granted > 0 ? g.remaining / g.granted : 0, expireAt: exp || '未知', expireMs: g.expireAt || null, daysLeft: days };
   });
   const tokExp = m.tokenExpiresAt ? new Date(m.tokenExpiresAt).toLocaleString() : '';
-  const tokHours = m.tokenExpiresAt ? Math.round((m.tokenExpiresAt - now) / 3600000) : null;
+  const tokHours = m.tokenExpiresAt ? (m.tokenExpiresAt - now) / 3600000 : null;
   return platformCard({
     name: 'MiniMax', sub: (m.plan && m.plan !== 'MiniMax') ? m.plan : 'MiniMax Code',
     remaining: fmt(m.remaining ?? 0),
     pill: st, pillOn: !!(ci.ok && ci.todayChecked),
     lines: [
-      tokExp ? '令牌到期：' + esc(tokExp) + (tokHours != null ? '（剩 ' + tokHours + ' 小时）' : '') + ' · ' + (m.canRefresh ? '有刷新令牌，自动续期' : '没有刷新令牌，过期要重登') : '',
+      tokExp ? '令牌到期：' + esc(tokExp) + (tokHours != null ? '（' + leftStr(tokHours) + '）' : '') + ' · ' + (m.canRefresh ? '有刷新令牌，自动续期' : '没有刷新令牌，过期要重登') : '',
       '签到：' + esc(st) + (ci.ok && ci.points != null ? ' · 今日 ' + ci.points + ' 分' : '') + (ci.ok && ci.bonus ? ' · 加分 ' + ci.bonus : ''),
       '本地反代：' + (rl ? (rl.online ? '8788 在线' : (rl.entry ? '8788 离线（点右上角反代按钮启动）' : '8788 离线，且本机没装 waygate-mmcode（npm i -g waygate-mmcode）')) : '未知')
     ],
     packages,
     emptyPkgs: '这个号当下没有剩余积分包。',
-    foot: '<div class="rowbtns"><button data-mm-checkin="1">MiniMax 签到</button>' + relayBtn + '</div>'
+    foot: '<div class="rowbtns"><button data-mm-checkin="1">MiniMax 签到</button>'
+      + tokBadge('别用官方客户端登同一个号：MiniMax 的 refresh token 是一次性的，官方桌面端或 mcode 登上去会把这边反代的令牌顶掉，8788 立刻失效，得回来重新登录。')
+      + relayBtn + '</div>'
   });
 }
 let STATE = null;
@@ -2783,10 +2913,7 @@ function paint(j){
   STATE = j;
   document.getElementById('stamp').textContent = '更新于 ' + new Date(j.at).toLocaleTimeString();
   document.getElementById('thr').value = j.lowThreshold;
-  const ci = j.checkin || {};
-  document.getElementById('ciStamp').textContent = ci.ok
-    ? (ci.todayCheckedIn ? '今日已签 · 连续 ' + ci.streak + ' 天' : '今日未签 · 连续 ' + ci.streak + ' 天（今日 ' + ci.todayCredit + ' 分）')
-    : '签到状态读不到';
+  document.getElementById('ciStamp').innerHTML = checkinSummary(j);
   const ac = j.autoCheckin || {};
   document.getElementById('autoOn').checked = ac.enabled !== false;
   if (ac.time) document.getElementById('autoTime').value = ac.time;
@@ -3030,8 +3157,9 @@ function loginLine(a){
   const L = a.login || {};
   if (L.running) return '<div class="muted">登录中：点开下面的链接，在浏览器里完成授权（120 秒内有效）</div>';
   if (L.stale) return '<div class="err">上次发起的登录被中断了（插件重载过），点「登录」重来</div>';
-  if (L.doneAt && L.ok) return '<div class="ok">登录成功（' + new Date(L.doneAt).toLocaleTimeString() + '）</div>';
-  if (L.doneAt && L.error) return '<div class="err">' + esc(L.error) + '</div>';
+  const fresh = L.doneAt && Date.now() - Number(L.doneAt) < 3600000;
+  if (fresh && L.ok) return '<div class="ok">登录成功（' + new Date(L.doneAt).toLocaleTimeString() + '）</div>';
+  if (fresh && L.error) return '<div class="err">' + esc(L.error) + '</div>';
   return '';
 }
 function ciLine(a){
@@ -3044,15 +3172,16 @@ function accCard(a){
   const on = !!a.relayOnline;
   const relayPill = '<button class="pill link ' + (on ? 'on' : 'off') + '" data-acc-relay="' + (on ? 'stop' : 'start') + '" data-id="' + esc(a.id) + '">反代 ' + a.port + (on ? ' 在线' : ' 离线') + '</button>';
   const who = (a.nickname ? esc(a.nickname) : (a.kind === 'intl' && a.uid ? '国际版 ' + esc(String(a.uid).slice(0, 8)) : (a.hasCred ? '凭证里没昵称' : '未登录'))) + (a.kind === 'intl' ? ' · 海外版' : '');
+  const uidLine = a.hasCred && a.uid ? '<div class="muted">uid ' + esc(a.uid) + '</div>' : '';
   const meta = a.hasCred
-    ? 'uid ' + esc(a.uid || '?') + ' · 登录态到期 ' + esc(a.tokenExpiresAt || '未知') + (a.tokenExpiresInHours != null ? '（剩 ' + a.tokenExpiresInHours + ' 小时）' : '')
-    : '这个目录里还没有 ' + (a.kind === 'intl' ? 'auth.json' : 'credential.json');
-  const url = a.login && a.login.url && (a.login.running || a.login.ok !== true)
+    ? '<div class="muted">登录态到期 ' + esc(a.tokenExpiresAt || '未知') + (a.tokenExpiresInHours != null ? '（' + leftStr(a.tokenExpiresInHours) + '）' : '') + '</div>'
+    : '<div class="muted">这个目录里还没有 ' + (a.kind === 'intl' ? 'auth.json' : 'credential.json') + '</div>';
+  const url = a.login && a.login.url && a.login.running
     ? '<div class="muted" style="margin-top:6px;word-break:break-all">授权链接（点开登录）：<a href="' + esc(a.login.url) + '" target="_blank" rel="noreferrer">' + esc(a.login.url) + '</a></div>'
     : '';
   return '<div class="card"><div class="head"><span class="name">' + esc(a.label) + '</span><span class="sub">' + who + '</span>' + relayPill + '</div>'
-    + '<div class="muted" style="word-break:break-all">' + esc(a.home) + '</div>'
-    + '<div class="muted">' + meta + '</div>'
+    + '<div class="muted" title="' + esc(a.home) + '">' + esc(a.homeShort || a.home) + '</div>'
+    + uidLine + meta
     + loginLine(a) + url
     + '<div class="muted">' + ciLine(a) + '</div>'
     + '<div class="rowbtns">'
@@ -3061,8 +3190,8 @@ function accCard(a){
     + '<button data-acc-relay2="' + (on ? 'stop' : 'start') + '" data-id="' + esc(a.id) + '">' + (on ? '停止反代' : '启动反代') + '</button>'
     + '<button data-acc-log="relay" data-id="' + esc(a.id) + '">反代日志</button>'
     + '<button data-acc-log="login" data-id="' + esc(a.id) + '">登录日志</button>'
-    + '<label class="thr">标签 <input data-acc-label="' + esc(a.id) + '" value="' + esc(a.label) + '" size="6"></label>'
-    + '<button data-acc-savelabel="' + esc(a.id) + '">存</button>'
+    + '<span class="lbl"><label class="thr">标签 <input data-acc-label="' + esc(a.id) + '" value="' + esc(a.label) + '" size="6"></label>'
+    + '<button data-acc-savelabel="' + esc(a.id) + '">存</button></span>'
     + (a.removable ? '<button class="danger" data-acc-remove="' + esc(a.id) + '">移除</button>' : '')
     + '</div><pre class="log" id="log-' + esc(a.id) + '" hidden></pre></div>';
 }
@@ -3076,32 +3205,37 @@ function platformAccCard(p){
   const loggedPill = ci.ok
     ? '<span class="pill ' + (ci.todayChecked ? 'on' : 'off') + '">' + (ci.todayChecked ? '今日已签' : '今日未签') + '</span>'
     : '<span class="pill on">已登录</span>';
-  const meta = 'uid ' + esc(p.uid || '?') + ' · 登录态到期 ' + esc(p.tokenExpiresAt || '未知') + (p.tokenExpiresInHours != null ? '（剩 ' + p.tokenExpiresInHours + ' 小时）' : '')
-    + (p.canRefresh ? ' · 自动续期' : ' · 过期要重登');
+  const uidLine = (p.uid && p.uid !== '?') ? '<div class="muted">uid ' + esc(p.uid) + '</div>' : '';
+  const meta = '<div class="muted">登录态到期 ' + esc(p.tokenExpiresAt || '未知') + (p.tokenExpiresInHours != null ? '（' + leftStr(p.tokenExpiresInHours) + '）' : '') + (p.canRefresh ? ' · 自动续期' : ' · 过期要重登') + '</div>';
   const ciText = ci.ok
     ? ('签到：' + (ci.status === 'none' || ci.status === 'unavailable' ? '当前没有可领取的活动' : (ci.todayChecked ? '今日已签' : '今日未签'))
       + (ci.streak != null ? ' · 连续 ' + ci.streak + ' 天' : '')
       + (ci.rewardCredits != null ? ' · ' + ci.rewardCredits + ' 分' : ''))
     : (ci.status === 'unavailable' ? '签到：签到接口未开放' : '签到：状态读不到');
   const L = p.login || {};
+  const fresh = L.doneAt && Date.now() - Number(L.doneAt) < 3600000;
   const loginMsg = L.running
     ? '<div class="muted">登录中：点开下面的链接，在浏览器里完成授权（120 秒内有效）</div>'
     : (L.stale ? '<div class="err">上次发起的登录被中断了（插件重载过），点「重新登录」重来</div>'
-      : (L.doneAt && L.ok ? '<div class="ok">登录成功（' + new Date(L.doneAt).toLocaleTimeString() + '）</div>'
-        : (L.doneAt && L.error ? '<div class="err">' + esc(L.error) + '</div>' : '')));
-  const url = L.url && (L.running || L.ok !== true)
+      : (fresh && L.ok ? '<div class="ok">登录成功（' + new Date(L.doneAt).toLocaleTimeString() + '）</div>'
+        : (fresh && L.error ? '<div class="err">' + esc(L.error) + '</div>' : '')));
+  const url = L.url && L.running
     ? '<div class="muted" style="margin-top:6px;word-break:break-all">授权链接（点开登录）：<a href="' + esc(L.url) + '" target="_blank" rel="noreferrer">' + esc(L.url) + '</a></div>'
     : '';
   return '<div class="card"><div class="head"><span class="name">' + esc(p.label) + '</span><span class="sub">' + sub + '</span>' + loggedPill + '</div>'
-    + '<div class="muted" style="word-break:break-all">' + esc(p.path || '') + '</div>'
-    + '<div class="muted">' + meta + '</div>'
+    + '<div class="muted" title="' + esc(p.path || '') + '">' + esc(p.pathShort || p.path || '') + '</div>'
+    + uidLine
+    + meta
     + loginMsg + url
-    + '<div class="muted">' + ciText + '</div>'
+    + '<div class="muted">' + esc(ciText) + '</div>'
+    + ''
+    + (p.id === 'qwenwork' ? '<div class="muted">走 Magpie 网关 127.0.0.1:3425（magpie 要开着；登录态也在 magpie 里）</div>' : '')
     + '<div class="rowbtns">'
     + '<button data-plat-login="' + esc(p.id) + '">重新登录</button>'
     + '<button data-plat-checkin="' + esc(p.id) + '">签到</button>'
-    + '<label class="thr">标签 <input data-plat-label="' + esc(p.id) + '" value="' + esc(p.label) + '" size="6"></label>'
-    + '<button data-plat-savelabel="' + esc(p.id) + '">存</button>'
+    + (p.id === 'minimax' ? tokBadge('别用官方客户端登同一个号：refresh token 一次性，官方桌面端 / mcode 登录会顶掉这边的令牌。') : '')
+    + '<span class="lbl"><label class="thr">标签 <input data-plat-label="' + esc(p.id) + '" value="' + esc(p.label) + '" size="6"></label>'
+    + '<button data-plat-savelabel="' + esc(p.id) + '">存</button></span>'
     + '</div></div>';
 }
 function paintAcc(j){
@@ -3274,6 +3408,7 @@ function mdlErrInfo(e, who){
   const s = String(e || '').trim();
   if (!s) return null;
   if (/登录态/.test(s)) return { hint: '未登录', line: '', raw: s };
+  if (/没有可用模型/.test(s)) return { hint: '没有可用模型', line: who + ' 当前没有可用模型（免费档 / 未开通）', raw: s.length > 16 ? s : '' };
   const cmd = /Command failed|index\.js|没跑到|node\.exe/i.test(s);
   let line;
   if (cmd) line = who + ' 模型清单读不到（命令跑了但没吐东西）';
@@ -3287,6 +3422,14 @@ function mdlErrHtml(ei){
   if (!ei) return '';
   return (ei.line ? '<div class="merr">' + esc(ei.line) + '</div>' : '')
     + (ei.raw ? '<details class="mraw"><summary>看原始报错</summary><pre>' + esc(ei.raw) + '</pre></details>' : '');
+}
+function mdlRowsHtml(rows, split, emptyText){
+  if (!rows.length) return '<div class="empty">' + emptyText + '</div>';
+  const yes = rows.filter((m) => m.available === true);
+  const rest = rows.filter((m) => m.available !== true);
+  if (!split || !yes.length || !rest.length) return '<div class="mlist">' + rows.map(mrowHtml).join('') + '</div>';
+  return '<div class="msec">可选 · ' + yes.length + '</div><div class="mlist">' + yes.map(mrowHtml).join('') + '</div>'
+    + '<div class="msec">不可选 / 未探测 · ' + rest.length + '</div><div class="mlist">' + rest.map(mrowHtml).join('') + '</div>';
 }
 function mdlCard(a){
   const plain = a.nickname || (a.kind === 'intl' && a.uid ? '国际版 ' + String(a.uid).slice(0, 8) : a.label);
@@ -3308,7 +3451,7 @@ function mdlCard(a){
     + (ei ? '<span class="mhint">' + esc(ei.hint) + '</span>' : '')
     + btn + '</div>'
     + mdlErrHtml(ei)
-    + (rows.length ? '<div class="mlist">' + rows.map(mrowHtml).join('') + '</div>' : '<div class="empty">' + (a.loggedIn ? '这个号没有返回模型清单。' : '还没登录，去「账号」页点「登录」。') + '</div>')
+    + mdlRowsHtml(rows, a.kind === 'intl', a.loggedIn ? '这个号没有返回模型清单。' : '还没登录，去「账号」页点「登录」。')
     + '</div>';
 }
 function platformMdlCard(p){
@@ -3324,7 +3467,7 @@ function platformMdlCard(p){
     + (ei ? '<span class="mhint">' + esc(ei.hint) + '</span>' : '')
     + '</div>'
     + mdlErrHtml(ei)
-    + (n ? '<div class="mlist">' + rows.map(mrowHtml).join('') + '</div>' : '<div class="empty">' + (p.error ? (ei && ei.hint === '未登录' ? '还没登录，暂时没有模型清单。' : '这次没拿到模型清单。') : '没有模型清单。') + '</div>')
+    + mdlRowsHtml(rows, true, p.error ? (ei && ei.hint === '未登录' ? '还没登录，暂时没有模型清单。' : '这次没拿到模型清单。') : '没有模型清单。')
     + '</div>';
 }
 function paintModels(j){
@@ -3368,13 +3511,20 @@ document.getElementById('autoSave').onclick = async () => {
   } catch (e) { document.getElementById('autoStamp').textContent = '保存失败：' + e.message; }
 };
 // ── 消耗页 ──
+function dayTipHtml(d){
+  const ms = (d.models || []).slice().sort((x, y) => (Number(y.credit) || 0) - (Number(x.credit) || 0));
+  let h = '<b>' + esc(d.date || '') + '</b><div class="tm"><span>消耗</span><span>' + rnd(d.credit || 0) + ' 分 · ' + (d.requests || 0) + ' 次</span></div>';
+  for (const m of ms.slice(0, 6)) h += '<div class="tm"><span>' + esc(m.model) + '</span><span>' + rnd(m.credit || 0) + ' 分</span></div>';
+  if (ms.length > 6) h += '<div class="tm"><span>还有 ' + (ms.length - 6) + ' 个模型</span><span></span></div>';
+  return h;
+}
 function useCard(a){
   const who = esc(a.nickname || (a.kind === 'intl' && a.uid ? '国际版 ' + String(a.uid).slice(0, 8) : a.label));
   const kind = a.kind === 'intl' ? '海外版' : '国内版';
   if (!a.ok) return '<div class="card mdl"><div class="head"><span class="name">' + who + '</span><span class="sub">' + kind + '</span></div><div class="err">' + esc(a.error || '查不到') + '</div></div>';
   const days = (a.days || []).slice().reverse();
   const max = Math.max(1, ...days.map((d) => Number(d.credit) || 0));
-  const bars = days.map((d) => '<div class="ubar" title="' + esc(d.date) + ' · ' + rnd(d.credit) + ' 分 · ' + d.requests + ' 次"><i style="height:' + Math.round((Number(d.credit) || 0) / max * 44) + 'px"></i></div>').join('');
+  const bars = days.map((d) => '<div class="ubar" tabindex="0" aria-label="' + esc(d.date) + '"><i style="height:' + Math.round((Number(d.credit) || 0) / max * 44) + 'px"></i><span class="utip">' + dayTipHtml(d) + '</span></div>').join('');
   const labs = days.map((d) => '<span>' + esc(String(d.date || '').slice(5)) + '</span>').join('');
   const models = a.byModel || [];
   const top = Math.max(1, ...models.map((m) => Number(m.credit) || 0));
@@ -3401,8 +3551,14 @@ function platformUseCard(p){
   if (!p.ok) return '<div class="card mdl plat">' + head + '<div class="err">' + esc(p.error || '查不到') + '</div></div>';
   if (p.id === 'qoder') {
     const days = p.days || [];
+    const sum7 = days.reduce((s, d) => s + (Number(d.credit) || 0), 0);
+    if (!sum7) {
+      return '<div class="card mdl plat">' + head
+        + '<div class="uplt"><div class="uplt-main"><div class="big">' + fmt(p.total != null ? p.total : 0) + '<small>累计消耗</small></div>'
+        + '<div class="muted cmeta">近 7 天没有消耗记录（这个号没有额度，模型都用不了）</div></div></div>' + foot + '</div>';
+    }
     const max = Math.max(1, ...days.map((d) => Number(d.credit) || 0));
-    const bars = days.map((d) => '<div class="ubar" title="' + esc(d.date) + ' · ' + rnd(d.credit) + ' 分"><i style="height:' + Math.round((Number(d.credit) || 0) / max * 44) + 'px"></i></div>').join('');
+    const bars = days.map((d) => '<div class="ubar" tabindex="0" aria-label="' + esc(d.date) + '"><i style="height:' + Math.round((Number(d.credit) || 0) / max * 44) + 'px"></i><span class="utip">' + dayTipHtml(d) + '</span></div>').join('');
     const labs = days.map((d) => '<span>' + esc(String(d.date || '').slice(5)) + '</span>').join('');
     return '<div class="card mdl plat">' + head
       + '<div class="uplt"><div class="uplt-main">'
@@ -3415,7 +3571,12 @@ function platformUseCard(p){
   }
   if (p.id === 'minimax') {
     const gs = p.grants || [];
-    const rows = gs.map((g) => '<div class="urow"><span class="un">' + new Date(g.grantedAt).toLocaleDateString() + ' 发放</span><span class="ub"><i style="width:' + Math.max(2, Math.round((g.remaining / Math.max(1, g.granted)) * 100)) + '%"></i></span><span class="uv"><b>' + rnd(g.remaining) + '</b> / ' + rnd(g.granted) + ' 分</span></div>').join('');
+    const rows = gs.map((g) => {
+      const untouched = g.remaining >= g.granted;
+      return '<div class="urow"><span class="un">' + new Date(g.grantedAt).toLocaleDateString() + ' 发放</span>'
+        + (untouched ? '<span class="ub"></span>' : '<span class="ub"><i style="width:' + Math.max(2, Math.round((g.remaining / Math.max(1, g.granted)) * 100)) + '%"></i></span>')
+        + '<span class="uv"><b>' + rnd(g.remaining) + '</b> / ' + rnd(g.granted) + ' 分' + (untouched ? ' · 未使用' : '') + '</span></div>';
+    }).join('');
     const remaining = gs.reduce((s, g) => s + g.remaining, 0);
     const consumed = gs.reduce((s, g) => s + g.consumed, 0);
     return '<div class="card mdl plat">' + head
@@ -3450,13 +3611,23 @@ function paintUsage(j){
   const weekSum = list.reduce((s, a) => s + (Number(a && a.week && a.week.credit) || 0), 0);
   const models = new Set();
   for (const a of list) for (const m of ((a && a.byModel) || [])) models.add(String(m.model));
-  const sitem = (label, value) => '<div class="sitem"><span class="sl">' + label + '</span><b class="sv">' + value + '</b></div>';
+  const sitem = (label, value, tip) => '<div class="sitem"' + (tip ? ' tabindex="0"' : '') + '><span class="sl">' + label + '</span><b class="sv">' + value + '</b>' + (tip ? '<span class="utip">' + tip + '</span>' : '') + '</div>';
+  const acctName = (a) => esc(a.nickname || (a.kind === 'intl' && a.uid ? '国际版 ' + String(a.uid).slice(0, 8) : a.label));
+  const tipRows = (rows) => rows.map((r) => '<div class="tm"><span>' + r[0] + '</span><span>' + r[1] + '</span></div>').join('');
+  const todayTip = list.length ? '<b>今日按账号</b>' + tipRows(list.map((a) => [acctName(a), rnd((a.today && a.today.credit) || 0) + ' 分 · ' + ((a.today && a.today.requests) || 0) + ' 次'])) : '';
+  const dayMap = new Map();
+  for (const a of list) for (const d of (a.days || [])) dayMap.set(d.date, (dayMap.get(d.date) || 0) + (Number(d.credit) || 0));
+  const weekTip = dayMap.size ? '<b>近 7 天按天</b>' + tipRows([...dayMap.entries()].sort((x, y) => String(x[0]).localeCompare(String(y[0]))).map(([k, v]) => [esc(k), rnd(v) + ' 分'])) : '';
+  const mtot = new Map();
+  for (const a of list) for (const m of (a.byModel || [])) mtot.set(String(m.model), (mtot.get(String(m.model)) || 0) + (Number(m.credit) || 0));
+  const modelTip = mtot.size ? '<b>模型排行</b>' + tipRows([...mtot.entries()].sort((x, y) => y[1] - x[1]).slice(0, 8).map(([k, v]) => [esc(k), rnd(v) + ' 分'])) : '';
+  const accTip = list.length ? '<b>按账号（近 7 天）</b>' + tipRows(list.map((a) => [acctName(a), rnd((a.week && a.week.credit) || 0) + ' 分'])) : '';
   const sum = (list.length || plats.length)
     ? '<div class="usum">'
-      + sitem('今日合计', rnd(daySum) + ' 分')
-      + sitem('近 7 天合计', rnd(weekSum) + ' 分')
-      + sitem('模型数', models.size + ' 个')
-      + sitem('账号', list.length + ' 个号' + (plats.length ? ' · ' + plats.length + ' 个平台' : ''))
+      + sitem('今日合计', rnd(daySum) + ' 分', todayTip)
+      + sitem('近 7 天合计', rnd(weekSum) + ' 分', weekTip)
+      + sitem('模型数', models.size + ' 个', modelTip)
+      + sitem('账号', list.length + ' 个号' + (plats.length ? ' · ' + plats.length + ' 个平台' : ''), accTip)
       + '</div>'
     : '';
   document.getElementById('useList').innerHTML = sum
@@ -3478,12 +3649,14 @@ syncWlLinks();
 
 export async function apply(ctx: any) {
   // 加载后过几秒把该开的反代拉起来（宿主重启/插件重载会把它们带走）
-  setTimeout(() => {
+  const tHeal = setTimeout(() => {
     healRelays().catch(() => {});
   }, 4000);
   // 定时签到：每分钟看一眼，到点且今天没签过就跑一遍
-  setTimeout(() => { maybeAutoCheckin().catch(() => {}); }, 12000);
-  setInterval(() => { maybeAutoCheckin().catch(() => {}); }, 60000);
+  const tFirst = setTimeout(() => { maybeAutoCheckin().catch(() => {}); }, 12000);
+  const tTick = setInterval(() => { maybeAutoCheckin().catch(() => {}); }, 60000);
+  // 不挡住进程退出：插件卸载 / 宿主关闭时这些定时器不该把进程拖着不放
+  for (const h of [tHeal, tFirst, tTick] as any[]) if (h && typeof h.unref === "function") h.unref();
   let cache: any = null;
   qwenTaskInvalidate = () => { cache = null; };
   const getState = async (force = false) => {
@@ -3493,15 +3666,22 @@ export async function apply(ctx: any) {
       if (cache.minimaxRelay) cache.minimaxRelay.online = await probePort(cache.minimaxRelay.port);
     }
     if (!force && cache && Date.now() - cache.at < 60000) return { ...cache, qwenTaskRun };
-    const accounts = await Promise.all(loadAccounts().map((a, i) => fetchAccount(a, i)));
+    const accounts = await Promise.all(loadAccounts().map((a, i) => fetchAccount(a, i).catch((e: any) => ({
+      id: a.id, label: a.label, credentialPath: a.credentialPath, loggedIn: false,
+      error: "查询异常：" + String(e?.message || e).slice(0, 160), port: portOf(a, i), relayOnline: false
+    }))));
     const history = recordSamples(accounts);
     const checkin = await readCheckin(force);
+    const cstore = readCheckinStore();
+    for (const a of accounts) { const c: any = cstore.byId[String(a.id)]; if (c) (a as any).checkin = c; }
+    // 任何一个平台的查询抛出来都不该让整个 /state 500：逐项兜底成 ok:false
+    const soft = (p: Promise<any>) => p.catch((e: any) => ({ ok: false, error: String(e?.message || e).slice(0, 200) }));
     const [qwenwork, qwenworkCheckin, qwenworkTask, qoder, qoderCheckin, minimax, minimaxCheckin] = await Promise.all([
-      fetchQwenworkCredits(), qwenworkCheckinStatus(), fetchQwenworkTaskCenter(),
-      fetchQoderCredits(), qoderCheckinStatus(),
-      fetchMinimaxCredits(), minimaxCheckinStatus()
+      soft(fetchQwenworkCredits()), soft(qwenworkCheckinStatus()), soft(fetchQwenworkTaskCenter()),
+      soft(fetchQoderCredits()), soft(qoderCheckinStatus()),
+      soft(fetchMinimaxCredits()), soft(minimaxCheckinStatus())
     ]);
-    if (qwenwork && qwenwork.ok) (qwenwork as any).checkin = qwenworkCheckin;
+    if (qwenwork && qwenwork.ok) { (qwenwork as any).checkin = qwenworkCheckin; qwenSnapshot = qwenwork; }
     if (qoder && qoder.ok) (qoder as any).checkin = qoderCheckin;
     if (minimax && minimax.ok) (minimax as any).checkin = minimaxCheckin;
     const usage = computeUsage(history);
@@ -3525,8 +3705,13 @@ export async function apply(ctx: any) {
   const readBody = async (req: any) => {
     let raw = "";
     try {
-      for await (const chunk of req) raw += chunk;
-      return raw ? JSON.parse(raw) : {};
+      for await (const chunk of req) {
+        raw += chunk;
+        if (raw.length > 1024 * 1024) break; // 兜底：别让超大请求体把内存吃光
+      }
+      const j = raw ? JSON.parse(raw) : {};
+      // JSON.parse 可以回 null / 数组 / 字符串，那些都会让各路由读字段时 500，一律当空对象
+      return j && typeof j === "object" && !Array.isArray(j) ? j : {};
     } catch {
       return {};
     }
@@ -3784,7 +3969,10 @@ export async function apply(ctx: any) {
   ctx.web.api("/plugins/buddy-credits/settings", async (req: any, res: any) => {
     try {
       const input = await readBody(req);
-      const v = Number(input.lowThreshold);
+      const rawThr = input.lowThreshold;
+      // 空串 / null / 布尔 / 对象都不能当 0 收下：清空输入框一存就把提醒线关成 0 了
+      const badThr = rawThr === "" || rawThr === null || rawThr === undefined || typeof rawThr === "boolean" || typeof rawThr === "object" || String(rawThr).trim() === "";
+      const v = badThr ? NaN : Number(rawThr);
       if (!Number.isFinite(v) || v < 0) {
         json(res, 400, { error: "提醒线要是一个不小于 0 的数" });
         return;
@@ -3908,7 +4096,8 @@ export async function apply(ctx: any) {
       const input = await readBody(req);
       json(res, 200, await probeIntlModels(String(input.id || "")));
     } catch (e: any) {
-      json(res, 500, { ok: false, error: e?.message || "探测失败" });
+      // probeIntlModels 抛出来的都是前置条件（没这个号 / 反代没跑 / 国内版不用探测），算 4xx 不算服务端故障
+      json(res, 400, { ok: false, error: e?.message || "探测失败" });
     }
   });
 
@@ -3934,7 +4123,7 @@ export async function apply(ctx: any) {
           lines.push(`${who}：可用 ${a.total} 分，${(a.packages || []).length} 个包${typeof a.total === "number" && a.total < st.lowThreshold ? `，低于提醒线 ${st.lowThreshold}` : ""}`);
           lines.push(`  反代 ${a.port} ${a.relayOnline ? "在线" : "离线"}`);
           for (const p of (a.packages || []).slice(0, 10)) {
-            const due = typeof p.daysLeft === "number" ? (p.daysLeft <= 0 ? "已到期" : `剩 ${p.daysLeft} 天`) : "到期未知";
+            const due = p.expireMs ? leftSpan(Number(p.expireMs) - Date.now()) : (typeof p.daysLeft === "number" ? (p.daysLeft <= 0 ? "已到期" : `还剩 ${p.daysLeft} 天`) : "到期未知");
             lines.push(`  · ${p.name} ${p.remain} 分，${p.expireAt || "未知"}（${due}）`);
           }
           if (a.tokenExpiresAt) lines.push(`  登录态到期 ${a.tokenExpiresAt}`);
