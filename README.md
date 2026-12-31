@@ -145,6 +145,22 @@ node tools/pack.mjs                # 打 release 包 + 对比作者 0.3.0 的 PR
 
 ## 更新
 
+### 0.1.38
+
+- **找到并修好 MiniMax 签到到不了账的根因：上游要浏览器 User-Agent + 网页网关参数**。实测：只带 `Bearer` 和 `timezone_id`（或只带 17 个网页参数）时，`POST /minimax-cloud/api/v1/signin/claim` 会回一个**假回执** —— `claim_result:1`、`claim_id` 都有、`panel` 里今天也写「已签」，但紧接着 `signin/status` 还是 `status:2`（可领）、`credit/details` 也没有新发放、余额不动。**缺的是 `User-Agent`**：Node 自带的 `fetch` 默认 UA 被上游当非浏览器，给的是模板回执；换成 Chrome UA 就真入账了。
+  - 现在两处都加上了同款 Chrome UA（`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36`）：网页网关请求 `minimaxGatewayFetch`（17 个网关参数 + `x-timestamp` / `x-signature` / `yy` 签名）以及裸 OAuth 兜底 `mmcodeUpstream`。
+  - **到账按账本核对**：claim 之后查 `credit/details`，只认**新出现的发放笔**（`granted_at_ms > 基线 latestAt`），其 `granted_amount` 合计 ≥ 本次 `points` 才算到账；对不上就不写 +分。
+  - 实测（2027-01-01）：`credits/details` 从 6 笔变 7 笔，最新一笔 `2027/1/1 01:17:41 +1000`，`signin/status` 今日从 2 变 3。
+- **按社区评审意见：签到状态与实际到账金额分开显示**。
+  - 状态已签但账本里没见到这笔发放 → 只写「已签·积分未到账 / 请到官网签到」，**不再报「签到成功 +400」**，也不写进自动签到记录（记「已签但积分未到账」）；状态与金额都确认了才写 +分。
+  - **无关的小额入账不再误判**：旧逻辑只要 `latestAt/grants/remaining` 有变化就当本次到账，一笔无关的 +1 分也能让它误以为领到了 400 分；现在只认「新发放笔 ≥ 本次 points」。
+  - `claim_result` 语义：**1 = Claimed（本次领到）、2 = AlreadyClaimed（今天已领过）**，回 `ALREADY_CLAIMED` 且不再报 +400；两者都不是就不算签成功。
+  - 面板 `status` 已经是「已签」（当天在网页签过）时，也会去账本里核对这笔金额够不够，见不到就标「未到账」。
+  - 没核实的金额会留一条待确认记录（`data/minimax-pending.json`），之后每次刷新（含 60 秒自动刷新）复查账本，真到账就自动确认掉。
+- **自动签到保存提示不再被覆盖**：以前点「存」闪一下就被整页刷新的 paint() 冲掉，看着像没保存；现在固定显示「当前设置（自动签到已开/已关，每天 HH:MM）｜ 上次自动签到 …」，保存后回显「已保存 · …」。
+- **更正了一条旧假记录**：`data/checkin.json` 里 2026-12-31 那条「MiniMax 已签 +400」是假回执写下的，已改成「已受理，积分待确认（原记录的 +400 未在账本里核实，已更正）」并加了说明。
+- **兜底保留**：网关请求失败会自动回退裸 OAuth 老路（同样带 Chrome UA），两条路都不通才报错。
+
 ### 0.1.37
 
 - **MiniMax 网页端改了签到接口 —— 签到改走网页同款「带签名的网关请求」**：现在网页端要求请求带上整组网关参数（`device_platform=web / biz_id=3 / app_id=3001 / version_code=22201 / unix / timezone_offset / sys_language / lang / uuid / device_id / os_name / browser_name / browser_language / browser_platform / user_id / screen_width / screen_height / client=web` + `token`）以及 `authorization: Bearer`、`x-timestamp`（秒）、`x-signature = md5(timestamp + 盐 + body)`、`yy = md5(encodeURIComponent(带 query 的完整路径) + "_" + body + md5(ms) + "ooui")` 两个签名头。**只带 `Bearer` + `timezone_id` 的裸 OAuth 调 `signin/claim` 会被上游「受理但不落账」**：回执是 `claim_result=1`、`points=400`，可紧接着 `signin/status` 里今天仍是「可领取」、`credit/details` 也没多出新发放、余额不变——界面就会「报签到成功 +400、刷新又显示今日未签」。
