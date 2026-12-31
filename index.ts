@@ -757,10 +757,16 @@ async function minimaxCreditSnapshot(): Promise<any> {
 /** 按「新出现的发放笔」核对到账：details 里 granted_at_ms > before.latestAt 的新条目，
  *  其 granted_amount 合计 ≥ 本次 points 才算真到账。返回 { confirmed, credited }。
  *  ⚠ 不再用 latestAt/grants/remaining 的整体变化判到账——无关的 +1 也能让它变，会误判。 */
+function minimaxBaselineValid(b: any): boolean {
+  return !!(b && Number.isFinite(Number(b.latestAt)) && Number(b.latestAt) > 0);
+}
+/** 基线是否有效：latestAt 必须是个真实时间戳（>0）。拿不到基线（账本读失败 / 旧记录没存）
+ *  就**没法判断哪些发放是本次新增** —— 这时一律返回未确认，绝不把旧发放当今天这笔。 */
 function minimaxAmountConfirmed(before: any, after: any, points: number, atMs: number): any {
   if (!before || !before.ok || !after || !after.ok) return { confirmed: false, credited: 0, reason: "账本读不到" };
+  if (!minimaxBaselineValid(before)) return { confirmed: false, credited: 0, reason: "缺少基线，无法确认是否本次新增" };
   const pts = Number(points || 0);
-  const cut = Number(before.latestAt || 0);
+  const cut = Number(before.latestAt);
   const rows: any[] = Array.isArray(after.rows) ? after.rows : [];
   const fresh = rows.filter((g) => Number(g.at || 0) > cut);
   let credited = 0;
@@ -784,10 +790,12 @@ async function minimaxClaim() {
     let chk: any = { confirmed: false, credited: 0, reason: "账本读不到" };
     if (after.ok) {
       if (pend) {
-        // 之前留过待确认：按当时的基线核对新发放笔
-        chk = minimaxAmountConfirmed({ ok: true, latestAt: Number((pend.baseline && pend.baseline.latestAt) || 0) }, after, pts, Number(pend.at || 0));
+        // 之前留过待确认：按当时的基线核对新发放笔；基线缺失/无效 → 不确认（旧发放不能当今天新增）
+        chk = minimaxBaselineValid(pend.baseline)
+          ? minimaxAmountConfirmed({ ok: true, latestAt: Number(pend.baseline.latestAt) }, after, pts, Number(pend.at || 0))
+          : { confirmed: false, credited: 0, reason: "缺少基线，无法确认是否本次新增" };
       } else {
-        // 没留过待确认（用户在官网/别处签的）：看「今天本地日期内的发放笔」是否够本次分
+        // 没留过待确认（今天在别处签过）：看「今天本地日期内的发放笔」是否够本次分
         const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
         const dayEnd = dayStart.getTime() + DAY;
         let todayCredited = 0;
@@ -819,7 +827,7 @@ async function minimaxClaim() {
     };
     writeMmPending(pendRec);
     return { ok: true, result: "ALREADY_CLAIMED", amountConfirmed: false, rewardCredits: 0, pending: pendRec,
-      message: "签到状态显示已签，但积分没在账本里见到（上游只在网页登录时入账），请到官网签到核对",
+      message: "签到状态显示已签，但积分还没在账本里见到，稍后会自动复查",
       detail: { status: "claimed", amount: chk, after: after && after.ok ? { latestAt: after.latestAt, grants: after.grants, remaining: after.remaining } : null }
     };
   }
@@ -879,8 +887,8 @@ async function minimaxClaim() {
   writeMmPending(pend);
   return {
     ok: true, result: "PENDING", amountConfirmed: false, rewardCredits: 0, pending: pend, streak,
-    // 说明：OAuth 直调只能拿到回执，上游只在网页登录态下真正入账 —— 如实这么说，别像成功
-    message: "MiniMax 签到回执成功但积分未到账（上游只在网页登录时入账），请到官网签到",
+    // 说明：claim 回执 ≠ 到账。缺 UA / 缺网页网关参数时上游只给模板回执，账本不动 —— 如实说「还在核对」
+    message: "MiniMax 签到回执成功，但积分还没在账本里见到，稍后自动复查（也可以再点一次签到）",
     error: "",
     detail: {
       status: statusClaimed ? "claimed" : ((afterSt && afterSt.ok && afterSt.status) || "unknown"),
@@ -898,13 +906,22 @@ async function minimaxRecheckPending(): Promise<any> {
   if (!pend || !pend.at) return null;
   if (pend.day && pend.day !== dayKey()) { clearMmPending(); return null; }
   const pts = Number(pend.points || 0);
-  const before: any = { ok: true, latestAt: Number((pend.baseline && pend.baseline.latestAt) || 0) };
   const after: any = await minimaxCreditSnapshot();
   if (!after.ok) return { ...pend, confirmed: false, note: "账本读不到" };
+  if (!minimaxBaselineValid(pend.baseline)) {
+    // 没有基线（建这条 pending 时账本读失败）：不能把任何旧发放当成今天新增 —— 保持待确认，
+    // 顺手把当前账本记成基线，这样之后真出现新发放笔才认。
+    const fixed = { ...pend, baseline: { latestAt: after.latestAt, grants: after.grants, remaining: after.remaining }, note: "原记录缺少基线，已补记当前账本；等新发放笔再确认" };
+    writeMmPending(fixed);
+    return { ...fixed, confirmed: false, credited: 0, note: fixed.note };
+  }
+  const before: any = { ok: true, latestAt: Number(pend.baseline.latestAt) };
   const chk = minimaxAmountConfirmed(before, after, pts, Number(pend.at || 0));
   if (chk.confirmed) {
+    // 已确认到账：清掉记录并返回 null —— 同一次刷新里卡片就直接显示「今日已签」，
+    // 别再拖着一条 pending 让用户刷新第二次才恢复。
     clearMmPending();
-    return { ...pend, confirmed: true, credited: chk.credited };
+    return null;
   }
   return { ...pend, confirmed: false, credited: chk.credited || 0, note: chk.reason || pend.note || "" };
 }
@@ -2395,15 +2412,15 @@ async function maybeAutoCheckin() {
       if (!x.ok) return `${who} 失败`;
       if (x.result === "NONE" || x.result === "none") return `${who} 没活动可领`;
       // ⚠ 未核实金额的绝不写 +N（PENDING = 上游已受理但账本里还没见到积分）
-      if (x.result === "PENDING") return `${who} 回执成功但积分未到账（请到官网签到）`;
+      if (x.result === "PENDING") return `${who} 回执成功、积分还在核对（稍后自动复查）`;
       if (x.result === "ALREADY_CLAIMED") {
         if (x.id === "minimax") {
           if (x.amountConfirmed && x.rewardCredits) return `${who} 今天已签过（已核对 +${x.rewardCredits}）`;
-          return `${who} 已签但积分未到账（请到官网签到）`;
+          return `${who} 已签、积分还在核对（稍后自动复查）`;
         }
         return `${who} 今天已签过`;
       }
-      if (x.id === "minimax" && x.amountConfirmed === false) return `${who} 已签但积分未到账（请到官网签到）`;
+      if (x.id === "minimax" && x.amountConfirmed === false) return `${who} 已签、积分还在核对（稍后自动复查）`;
       const got = (x.status && x.status.todayCredit ? ` +${x.status.todayCredit}` : "") || (x.rewardCredits != null && Number(x.rewardCredits) > 0 ? ` +${x.rewardCredits}` : "");
       return `${who} 已签${got}`;
     });
@@ -2572,9 +2589,6 @@ button.arming{color:var(--warn);border-color:var(--warn);background:color-mix(in
 #stopAll.arming{border-color:var(--warn);color:var(--warn)}
 button:disabled{opacity:.45;cursor:not-allowed}
 button.pill.link:hover{border-color:var(--accent);color:var(--accent)}
-a.pill.link{background:transparent;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
-a.pill.link:hover{border-color:var(--accent);color:var(--accent)}
-.rowbtns a.pill.link{margin-left:0}
 .big{font-size:26px;font-weight:700;margin:4px 0 0;line-height:1.2;font-variant-numeric:tabular-nums}
 .big small{font-size:13px;font-weight:400;color:var(--muted);margin-left:4px}
 .muted{color:var(--muted);font-size:12px}
@@ -3020,9 +3034,9 @@ function minimaxHtml(m, relay){
   // 待确认：上游说已签/已受理，但积分账本里还没见到这笔 → 明确标「金额待确认」，不写 +N
   const pend = m.pending || (STATE && STATE.minimaxPending) || null;
   const pendPts = pend && Number(pend.points || 0) > 0 ? Number(pend.points) : null;
-  const pendTip = pend ? ('上游只在网页登录时入账，这 ' + (pendPts || '签到') + ' 分还没到账，请到官网签到') : '';
-  // 账本里没见到积分就不算「已签」：状态栏老实写「积分未到账」，别让人以为签成了
-  const st = ci.ok ? (ci.todayChecked ? (pend ? '已签·积分未到账' : '今日已签') : '今日未签（可领）') : '签到状态读不到';
+  const pendTip = pend ? ('这 ' + (pendPts || '签到') + ' 分还没在账本里见到，点刷新会自动复查') : '';
+  // 账本里没见到这笔就不算「已签」：状态栏写「已签·积分待复核」，不让人以为已经到账
+  const st = ci.ok ? (ci.todayChecked ? (pend ? '已签·积分待复核' : '今日已签') : '今日未签（可领）') : '签到状态读不到';
   const now = Date.now();
   const grants = (m.grants || []).slice().sort((a, b) => Number(a.expireAt || 0) - Number(b.expireAt || 0));
   const totalGranted = grants.reduce((s, g) => s + Number(g.granted || 0), 0);
@@ -3036,21 +3050,18 @@ function minimaxHtml(m, relay){
   });
   const tokExp = m.tokenExpiresAt ? new Date(m.tokenExpiresAt).toLocaleString() : '';
   const tokHours = m.tokenExpiresAt ? Math.round((m.tokenExpiresAt - now) / 3600000) : null;
-  // 官网签到入口（插件不伪造请求；MiniMax 的积分只在网页登录态下才真正入账）
-  const siteUrl = 'https://agent.minimax.cn/';
-  const siteLink = '<a class="pill link" href="' + siteUrl + '" target="_blank" rel="noreferrer" title="在浏览器里打开 MiniMax 官网签到（积分只在网页登录态下入账）">去官网签到 ↗</a>';
   return platformCard({
     name: 'MiniMax', sub: (m.plan && m.plan !== 'MiniMax') ? m.plan : 'MiniMax Code',
     remaining: fmt(m.remaining ?? 0),
     pill: st, pillOn: !!(ci.ok && ci.todayChecked) && !pend,
     lines: [
       tokExp ? '令牌到期：' + esc(tokExp) + (tokHours != null ? '（剩 ' + tokHours + ' 小时）' : '') + ' · ' + (m.canRefresh ? '有刷新令牌，自动续期' : '没有刷新令牌，过期要重登') : '',
-      '签到：' + esc(st) + (ci.ok && ci.points != null ? ' · 今日 ' + ci.points + ' 分' : '') + (ci.ok && ci.bonus ? ' · 加分 ' + ci.bonus : '') + (pend ? ' · ' + esc(pendTip) : ' · 积分只在官网网页登录态下才入账，插件只能跟着复核'),
+      '签到：' + esc(st) + (ci.ok && ci.points != null ? ' · 今日 ' + ci.points + ' 分' : '') + (ci.ok && ci.bonus ? ' · 加分 ' + ci.bonus : '') + (pend ? ' · ' + esc(pendTip) : ' · 按网页同款请求（网关参数+签名+Chrome UA）代签，以账本新发放笔核对到账'),
       '本地反代：' + (rl ? (rl.online ? '8788 在线' : (rl.entry ? '8788 离线（点右上角反代按钮启动）' : '8788 离线，且本机没装 waygate-mmcode（npm i -g waygate-mmcode）')) : '未知')
     ],
     packages,
     emptyPkgs: '这个号当下没有剩余积分包。',
-    foot: '<div class="rowbtns"><button data-mm-checkin="1">MiniMax 签到</button>' + siteLink + relayBtn + '</div>'
+    foot: '<div class="rowbtns"><button data-mm-checkin="1">MiniMax 签到</button>' + relayBtn + '</div>'
   });
 }
 let STATE = null;
@@ -3147,9 +3158,9 @@ document.getElementById('checkin').onclick = async () => {
       if (r.status === 'unavailable') return who + ' 签到接口未开放';
       if (r.ok && (r.result === 'NONE' || r.result === 'none')) return who + ' 没活动可领';
       // 未核实金额的一律不写 +N（PENDING = 上游已受理但账本里还没见到积分）
-      if (r.result === 'PENDING') return who + ' MiniMax 签到回执成功但积分未到账（上游只在网页登录时入账），请到官网签到';
-      if (r.ok && r.result === 'ALREADY_CLAIMED') return who + ' 今天已签过' + (r.id === 'minimax' ? (r.amountConfirmed && r.rewardCredits ? '（已核对 +' + r.rewardCredits + '）' : '（积分未到账，请到官网签到）') : '');
-      if (r.id === 'minimax' && r.amountConfirmed === false) return who + (r.ok ? ' 回执成功但积分未到账（请到官网签到）' : ' 失败' + (r.error ? '：' + r.error : ''));
+      if (r.result === 'PENDING') return who + ' 回执成功，积分还在核对（稍后自动复查）';
+      if (r.ok && r.result === 'ALREADY_CLAIMED') return who + ' 今天已签过' + (r.id === 'minimax' ? (r.amountConfirmed && r.rewardCredits ? '（已核对 +' + r.rewardCredits + '）' : '（积分还在核对，稍后自动复查）') : '');
+      if (r.id === 'minimax' && r.amountConfirmed === false) return who + (r.ok ? ' 回执成功，积分还在核对（稍后自动复查）' : ' 失败' + (r.error ? '：' + r.error : ''));
       const got = (r.status && r.status.todayCredit ? ' +' + r.status.todayCredit : '') || (r.rewardCredits != null && Number(r.rewardCredits) > 0 ? ' +' + r.rewardCredits : '');
       return who + (r.ok ? ' 已签' + got : ' 失败' + (r.error ? '：' + r.error : ''));
     });
@@ -3193,12 +3204,12 @@ document.getElementById('platforms').addEventListener('click', async (ev) => {
       const mmTxt = !j.ok
         ? ('MiniMax 签到失败：' + (j.error || ''))
         : (j.result === 'PENDING'
-          ? ('MiniMax 签到：' + (j.message || 'MiniMax 签到回执成功但积分未到账（上游只在网页登录时入账），请到官网签到'))
+          ? ('MiniMax 签到：' + (j.message || '回执成功，积分还在核对（稍后自动复查）'))
           : (j.result === 'ALREADY_CLAIMED'
             ? ('MiniMax 签到：' + (j.message || '今天已签过'))
             : (j.amountConfirmed && j.rewardCredits != null
               ? ('MiniMax 签到：' + (j.message || ('签到成功 +' + j.rewardCredits + ' 分')))
-              : ('MiniMax 签到：' + (j.message || 'MiniMax 签到回执成功但积分未到账（上游只在网页登录时入账），请到官网签到')))));
+              : ('MiniMax 签到：' + (j.message || '回执成功，积分还在核对（稍后自动复查）')))));
       document.getElementById('stamp').textContent = mmTxt;
       await load(true);
     } catch (e) {
@@ -3512,7 +3523,7 @@ document.getElementById('viewAccounts').addEventListener('click', async (ev) => 
         const r = await postJson('/plugins/buddy-credits/' + (pid === 'qwenwork' ? 'qwenwork' : pid) + '-checkin', {});
         // 未核实金额不写 +N；PENDING 明确「积分待确认」
         const got = r.ok && r.amountConfirmed !== false && r.rewardCredits != null ? ' +' + r.rewardCredits : '';
-        const tail = r.result === 'PENDING' ? 'MiniMax 签到回执成功但积分未到账（上游只在网页登录时入账），请到官网签到' : (r.result === 'ALREADY_CLAIMED' ? ('今天已签过' + (r.id === 'minimax' ? (r.amountConfirmed ? got : '（积分未到账，请到官网签到）') : '')) : r.result === 'NONE' ? '没活动可领' : (r.ok ? ('已签' + (r.id === 'minimax' && r.amountConfirmed === false ? '（积分未到账，请到官网签到）' : got)) : ''));
+        const tail = r.result === 'PENDING' ? '回执成功，积分还在核对（稍后自动复查）' : (r.result === 'ALREADY_CLAIMED' ? ('今天已签过' + (r.id === 'minimax' ? (r.amountConfirmed ? got : '（积分还在核对，稍后自动复查）') : '')) : r.result === 'NONE' ? '没活动可领' : (r.ok ? ('已签' + (r.id === 'minimax' && r.amountConfirmed === false ? '（积分还在核对，稍后自动复查）' : got)) : ''));
         const msg = r.ok ? ((r.label || pid) + ' 签到：' + tail) : ((r.label || pid) + ' 签到失败：' + (r.error || r.status || ''));
       } finally { b.disabled = false; }
       await loadAccounts();
