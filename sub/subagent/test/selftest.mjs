@@ -413,7 +413,8 @@ await check("页面：接入了 resume（续跑按钮 + 提示条 + 接入说明
   assert.match(pageHtml, /id="q-resume"/);
   assert.match(inlineScript, /data-resume=/);
   assert.match(inlineScript, /RESUME_FROM/);
-  assert.match(inlineScript, /resume: RESUME_FROM/);
+  assert.match(inlineScript, /resume: resumeFrom/);          // 双入口后：submitRun 用参数传续跑目标
+  assert.match(inlineScript, /submitRun\(\{ resumeFrom/);
   // 接入说明里写清用法、老运行续不了、只能接已结束的、豆包续不了
   assert.match(pageHtml, /续跑（resume）/);
   assert.match(pageHtml, /0\.1\.35 之前跑的老运行没留对话历史，续不了|0\.1\.35 之前的老运行没有对话历史，续不了/);
@@ -1335,7 +1336,7 @@ await check("0.1.37 页面：只读/可写切换会重算「真给几个工具�
   assert.match(inlineScript, /已选 <b>/);
 });
 await check("过程按钮：再点一次收起过程，同时停掉轮询", () => {
-  assert.match(inlineScript, /SELECTED === r\.id \? "收起" : "看过程"/);
+  assert.match(inlineScript, /\(chainSel \? "收起" : "看过程"\)/);   // 链里任一条选中 → 这张卡显示「收起」
   assert.match(inlineScript, /if \(SELECTED === id\) \{[\s\S]*?SELECTED = null;[\s\S]*?clearInterval\(PROC_TIMER\)/);
   assert.match(inlineScript, /procBox\.hidden = true/);
 });
@@ -1422,9 +1423,237 @@ await check("0.1.37 端到端：白名单里的工具宿主没装 → 走 tools_
     assert.ok(JSON.stringify(miss).includes("draw"));
   });
 });
-await check("0.1.37 版本号：plugin.yaml 是 0.1.37", async () => {
+await check("0.1.38 版本号：plugin.yaml 是 0.1.38", async () => {
   const yaml = await readFile(new URL("../plugin.yaml", import.meta.url), "utf8");
-  assert.match(yaml, /^version:\s*"?0\.1\.37"?\s*$/m);
+  assert.match(yaml, /^version:\s*"?0\.1\.38"?\s*$/m);
+});
+
+// ── 续跑链分组（纯函数）+ 页面双入口 ─────────────────────────────
+const RC = await import("../lib/resume-chain.mjs");
+const mkRun = (id, extra = {}) => ({ id, status: "completed", started: 1000, resumable: true, model: "m", steps: 1, maxSteps: 12, ...extra });
+
+await check("链分组：一条 3 次的续跑串归成一张卡，latest 是最新那条，runs 旧→新", () => {
+  const runs = [
+    mkRun("sa-a", { started: 1000 }),
+    mkRun("sa-b", { started: 2000, resume: "sa-a" }),
+    mkRun("sa-c", { started: 3000, resume: "sa-b" }),
+  ];
+  const chains = RC.groupRunsByResume(runs);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].size, 3);
+  assert.equal(chains[0].id, "sa-c");                 // 卡片 id = 最新那条
+  assert.equal(chains[0].rootId, "sa-a");
+  assert.deepEqual(chains[0].runs.map((r) => r.id), ["sa-a", "sa-b", "sa-c"]);
+  assert.equal(chains[0].latest.id, "sa-c");
+});
+await check("链分组：独立 run 各自成链，不被吞掉", () => {
+  const runs = [
+    mkRun("s1", { started: 1000 }),
+    mkRun("s2", { started: 2000, resume: "s1" }),
+    mkRun("other", { started: 1500 }),
+    mkRun("solo", { started: 900 }),
+  ];
+  const chains = RC.groupRunsByResume(runs);
+  assert.equal(chains.length, 3);
+  const sizes = chains.map((c) => c.size).sort();
+  assert.deepEqual(sizes, [1, 1, 2]);
+  // 链之间按最新那条 started 倒序
+  assert.equal(chains[0].id, "s2");
+});
+await check("链分组：多分支（同一 root 被续两次）都收进一条链", () => {
+  const runs = [
+    mkRun("root", { started: 1000 }),
+    mkRun("b1", { started: 2000, resume: "root" }),
+    mkRun("b2", { started: 3000, resume: "root" }),
+    mkRun("b2x", { started: 4000, resume: "b2" }),
+  ];
+  const chains = RC.groupRunsByResume(runs);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].size, 4);
+  assert.deepEqual(chains[0].runs.map((r) => r.id), ["root", "b1", "b2", "b2x"]);
+  assert.equal(chains[0].latest.id, "b2x");
+});
+await check("链分组：父不在列表里（被截断/被删）→ 自己当根，不丢", () => {
+  const runs = [mkRun("only", { started: 1000, resume: "sa-gone" })];
+  const chains = RC.groupRunsByResume(runs);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].rootId, "only");
+  assert.equal(chains[0].size, 1);
+  assert.equal(chains[0].latest.id, "only");
+});
+await check("链分组：孤儿（resume 指向已删除 id）→ 独立一串", () => {
+  const runs = [
+    mkRun("orphan", { started: 1000, resume: "sa-deleted" }),
+    mkRun("normal", { started: 2000 }),
+  ];
+  const chains = RC.groupRunsByResume(runs);
+  assert.equal(chains.length, 2);
+  assert.ok(chains.some((c) => c.id === "orphan" && c.size === 1));
+});
+await check("链分组：成环（a→b→a）不死循环，也不把两条丢掉", () => {
+  const runs = [
+    mkRun("a", { started: 1000, resume: "b" }),
+    mkRun("b", { started: 2000, resume: "a" }),
+  ];
+  const chains = RC.groupRunsByResume(runs);
+  assert.equal(chains.reduce((n, c) => n + c.size, 0), 2);   // 两条都在
+  assert.ok(chains.length >= 1 && chains.length <= 2);
+});
+await check("链分组：自环（resume 指向自己）不死循环", () => {
+  const runs = [mkRun("self", { started: 1000, resume: "self" })];
+  const chains = RC.groupRunsByResume(runs);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].size, 1);
+});
+await check("链分组：乱序输入按 started 拍平（旧→新），不依赖入参顺序", () => {
+  const runs = [
+    mkRun("c", { started: 3000, resume: "b" }),
+    mkRun("a", { started: 1000 }),
+    mkRun("b", { started: 2000, resume: "a" }),
+  ];
+  const chains = RC.groupRunsByResume(runs);
+  assert.deepEqual(chains[0].runs.map((r) => r.id), ["a", "b", "c"]);
+  assert.equal(chains[0].latest.id, "c");
+});
+await check("续跑目标：只接这一串最新那条已结束的 run（不是根）", () => {
+  const chain = RC.groupRunsByResume([
+    mkRun("r", { started: 1000 }),
+    mkRun("m", { started: 2000, resume: "r" }),
+    mkRun("n", { started: 3000, resume: "m" }),
+  ])[0];
+  const t = RC.resumeTargetOfChain(chain);
+  assert.equal(t.blocked, false);
+  assert.equal(t.id, "n");
+});
+await check("续跑目标：最新那条还在跑/排队 → blocked（页面给停止，不给续跑）", () => {
+  const chain = RC.groupRunsByResume([
+    mkRun("r", { started: 1000 }),
+    mkRun("run2", { started: 2000, resume: "r", status: "running" }),
+  ])[0];
+  const t = RC.resumeTargetOfChain(chain);
+  assert.equal(t.blocked, true);
+  assert.equal(t.id, "");
+  assert.match(t.reason, /还在跑/);
+});
+await check("续跑目标：最新一条不可续（无 messages）但链里更早的能续 → blocked + 说明", () => {
+  const chain = RC.groupRunsByResume([
+    mkRun("r", { started: 1000, resumable: true }),
+    mkRun("m", { started: 2000, resume: "r", resumable: false }),
+  ])[0];
+  const t = RC.resumeTargetOfChain(chain);
+  assert.equal(t.blocked, true);
+  assert.equal(t.id, "m", "即便 blocked，id 也是最新那条（不让点到老 run）");
+  assert.match(t.reason, /更早那次还能续/);
+});
+await check("续跑目标：全链没有可续的 → blocked", () => {
+  const chain = RC.groupRunsByResume([mkRun("only", { resumable: false })])[0];
+  const t = RC.resumeTargetOfChain(chain);
+  assert.equal(t.blocked, true);
+  assert.match(t.reason, /没有可续/);
+});
+await check("过滤：按链里最新那条的状态筛（不是按整链任一条）", () => {
+  const chains = RC.groupRunsByResume([
+    mkRun("a1", { started: 1000, status: "completed" }),
+    mkRun("a2", { started: 2000, resume: "a1", status: "failed" }),
+    mkRun("b1", { started: 1500, status: "completed" }),
+    mkRun("c1", { started: 1800, status: "running", resumable: false }),
+  ]);
+  assert.equal(RC.filterChains(chains, "all").length, 3);
+  assert.deepEqual(RC.filterChains(chains, "done").map((c) => c.id), ["b1"]);
+  assert.deepEqual(RC.filterChains(chains, "failed").map((c) => c.id), ["a2"]);
+  assert.deepEqual(RC.filterChains(chains, "running").map((c) => c.id), ["c1"]);
+});
+await check("过滤：链里旧 run 是 failed、最新是 completed → 「完成」里有它，「失败」里没有", () => {
+  const chains = RC.groupRunsByResume([
+    mkRun("x1", { started: 1000, status: "failed" }),
+    mkRun("x2", { started: 2000, resume: "x1", status: "completed" }),
+  ]);
+  assert.equal(RC.filterChains(chains, "done").length, 1);
+  assert.equal(RC.filterChains(chains, "failed").length, 0);
+  assert.equal(chains[0].runs[0].status, "failed", "旧 run 自身状态还在（展开能看到）");
+});
+await check("链签名：同链不变、链变了签名变（页面靠它决定重建）", () => {
+  const a = RC.groupRunsByResume([mkRun("r", { started: 1000 }), mkRun("s", { started: 2000, resume: "r" })])[0];
+  const b = RC.groupRunsByResume([mkRun("r", { started: 1000 }), mkRun("s", { started: 2000, resume: "r" })])[0];
+  const c = RC.groupRunsByResume([mkRun("r", { started: 1000 }), mkRun("s", { started: 2000, resume: "r", status: "running" })])[0];
+  assert.equal(RC.chainSignature(a), RC.chainSignature(b));
+  assert.notEqual(RC.chainSignature(a), RC.chainSignature(c));
+});
+
+await check("页面：主按钮是「创建新的子代理」（不是模糊的「运行」）", () => {
+  assert.match(pageHtml, /id="q-go"[^>]*>[^<]*创建新的子代理/);
+  assert.ok(!/id="q-go"[^>]*>\s*运行\s*<\/button>/.test(pageHtml), "主按钮还叫「运行」");
+});
+await check("页面：续跑条里有独立按钮「继续这一串（接着 <短 id>）」，且有取消续跑", () => {
+  assert.match(inlineScript, /q-resume-go/);
+  assert.match(inlineScript, /继续这一串（接着 /);
+  assert.match(inlineScript, /q-resume-clear/);
+  assert.match(inlineScript, /submitRun\(\{ resumeFrom: RESUME_FROM \}\)/);
+});
+await check("页面：点「创建新的子代理」永远清掉 RESUME_FROM 并提示切回全新上下文", () => {
+  assert.match(inlineScript, /\$\("q-go"\)\.onclick = \(\) => \{[\s\S]*?const dropped = RESUME_FROM;[\s\S]*?RESUME_FROM = "";/);
+  assert.match(inlineScript, /已切回全新上下文（之前选的续跑 /);
+  assert.match(inlineScript, /submitRun\(\{\}\)/);                  // 主按钮走「不带 resume」那条
+});
+await check("页面：新建时任务为空要拦（只有续跑可以空）", () => {
+  assert.match(inlineScript, /if \(!task && !resumeFrom\)/);
+  assert.match(inlineScript, /新建子代理要先写任务说明/);
+});
+await check("页面：卡片按续跑链分组（groupRunsByResume + filterChains），一串一张卡", () => {
+  assert.match(inlineScript, /filterChains\(groupRunsByResume\(runs\), FILTER\)/);
+  assert.match(inlineScript, /function cardHtml\(chain\)/);
+  assert.match(inlineScript, /var r = chain\.latest;/);
+  assert.match(inlineScript, /共 ' \+ chain\.size \+ ' 次/);
+});
+await check("页面：卡片上的续跑按钮接的是 resumeTargetOfChain（链里最新可续那条）", () => {
+  assert.match(inlineScript, /var rt = resumeTargetOfChain\(chain\);*/);
+  assert.match(inlineScript, /!rt\.blocked/);
+  assert.match(inlineScript, /data-resume="' \+ esc\(rt\.id\)/);
+  assert.match(inlineScript, /续跑 · ' \+ esc\(String\(rt\.id\)\.slice\(-6\)\)/);
+  assert.match(inlineScript, /data-resume-blocked/);
+});
+await check("页面：链的「历次」可展开/收起，展开里能点旧 run 看过程", () => {
+  assert.match(inlineScript, /CHAIN_OPEN/);
+  assert.match(inlineScript, /data-chain=/);
+  assert.match(inlineScript, /class="chist-row/);
+  assert.match(inlineScript, /data-hist=/);
+  assert.match(inlineScript, /收起历次/);
+  assert.match(inlineScript, /历次 /);
+});
+await check("页面：点链里旧 run 会自动摊开历次，过程框挂到包含它的那张卡（不动 procBox 复用）", () => {
+  assert.match(inlineScript, /function cardForSelected\(box\)/);
+  assert.match(inlineScript, /row\.closest\("\.card"\)/);
+  assert.match(inlineScript, /if \(!CHAIN_OPEN && !\$\("cards"\)\.querySelector\(.\[data-card=/);
+  assert.match(inlineScript, /procBox\.parentNode !== card0/);
+});
+await check("页面：链卡签名含 chainSignature + 链大小（链变了才重建卡，不抖）", () => {
+  assert.match(inlineScript, /function cardSigOf\(chain, html\)/);
+  assert.match(inlineScript, /chainSignature\(chain\)/);
+  assert.match(inlineScript, /chain\.size \|\| 0/);
+  assert.match(inlineScript, /if \(sig === CARDS_SIG\)/);
+});
+await check("页面：点续跑会自动清空输入框里上次的字（取消或切回新建时还原，不丢字）", () => {
+  assert.match(inlineScript, /if \(!RESUME_FROM\) RESUME_STASH = \$\("q-task"\)\.value;/);
+  assert.match(inlineScript, /\$\("q-task"\)\.value = "";/);
+  assert.match(inlineScript, /let RESUME_STASH = "";/);
+  // 取消续跑还原
+  assert.match(inlineScript, /RESUME_FROM = "";[\s\S]{0,160}RESUME_STASH !== "" && \$\("q-task"\)\.value === ""[\s\S]{0,120}\$\("q-task"\)\.value = RESUME_STASH;/);
+  // 主按钮新建时也还原
+  assert.match(inlineScript, /const dropped = RESUME_FROM;[\s\S]{0,300}RESUME_STASH = "";/);
+});
+await check("页面：清空已完成 / 删掉正在看的那条 → 过程区（卡片 procBox + 表单 #q-proc）一并清掉", () => {
+  assert.match(inlineScript, /function clearProc\(\)/);
+  assert.match(inlineScript, /clearProc\(\)[\s\S]{0,400}clearInterval\(PROC_TIMER\)/);
+  // 卡片过程框：隐藏 + 清空内容 + 摘下来
+  assert.match(inlineScript, /if \(procBox\) \{ procBox\.hidden = true; procBox\.innerHTML = "";/);
+  // 表单 #q-proc 也清
+  assert.match(inlineScript, /var qp = \$\("q-proc"\);[\s\S]{0,90}qp\.hidden = true; qp\.innerHTML = "";/);
+  // 取消选中
+  assert.match(inlineScript, /SELECTED = null;\s*\}/);
+  // 清空已完成：先 clearProc 再 load
+  assert.match(inlineScript, /post\("\/clear-finished", \{\}\)\.then\(\(\) => \{ clearProc\(\); return load\(\); \}\)/);
+  // 删单条：正在看的那条被删 → clearProc
+  assert.match(inlineScript, /const wasWatching = SELECTED === goneId;[\s\S]{0,160}if \(wasWatching\) clearProc\(\);/);
 });
 console.log("");
 console.log(`结果：${pass} 项通过，${fail} 项失败`);

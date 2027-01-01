@@ -3,12 +3,16 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 import { DEFAULT_SYSTEM_PROMPT, HANDS_TOOLS } from "./config.mjs";
+import { groupRunsByResume, finishedOfChain, resumeTargetOfChain, chainStatus, filterChains, chainSignature } from "./resume-chain.mjs";
 
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const js = (v) => JSON.stringify(v);
 
 export function renderRunnerPage({ readme = "" } = {}) {
   const defPrompt = esc(DEFAULT_SYSTEM_PROMPT);
+  // 续跑链分组的纯函数源码（跟 lib/resume-chain.mjs 同一份，不手抄）
+  const chainFnsSrc = [groupRunsByResume, finishedOfChain, resumeTargetOfChain, chainStatus, filterChains, chainSignature]
+    .map((f) => f.toString()).join(String.fromCharCode(10) + String.fromCharCode(10));
   // 0.1.37：工具勾选项不再写死那 5 个 hands —— 由 /state 的 tools.cards 现画（带中文短名 + 分组 + 搜索）。
   const toolChips = "<div class=\"tw-empty\">正在读取宿主工具清单…</div>";
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -53,6 +57,13 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .card .m{font-size:12px;color:var(--muted);margin-top:3px}
 .card .acts{display:flex;gap:6px;margin-top:6px}
 .card .acts button{padding:3px 9px;font-size:12px}
+.cbadge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;background:rgba(97,88,217,.16);color:var(--accent);border:1px solid rgba(97,88,217,.35);white-space:nowrap}
+.chist{margin-top:6px;border-top:1px dashed var(--line);padding-top:5px}
+.chist-row{font-size:11.5px;color:var(--muted);padding:2px 0;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.chist-row.now{color:inherit}
+.chist-row .linkbtn{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}
+.chist-row .hd{font-size:11px}
+.chist-toggle{margin-left:6px;font-size:12px}
 .proc{margin-top:10px;border:1px dashed var(--line);border-radius:10px;padding:8px 10px;max-height:340px;overflow:auto;font-size:12px}
 .proc .ev{border-bottom:1px solid rgba(127,127,127,.14);padding:4px 0}
 .proc .ev:last-child{border-bottom:0}
@@ -115,10 +126,11 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <div style="flex:0 0 auto;align-self:flex-end"><button id="q-model-ok" type="button" title="确认当前选的模型，并把它存成默认模型（以后新开的运行就用它）">确认</button></div>
       <div style="flex:1 1 130px"><label class="f" for="q-mode">模式</label><select id="q-mode"><option value="read-only">只读</option><option value="workspace-write">可写（workspace-write）</option></select></div>
       <div style="flex:0 1 110px"><label class="f" for="q-steps">步数</label><input id="q-steps" type="number" min="1" max="500" value="12"></div>
-      <div style="flex:0 0 auto;align-self:flex-end"><button id="q-go" class="primary">运行</button></div>
+      <div style="flex:0 0 auto;align-self:flex-end"><button id="q-go" class="primary" title="用全新上下文新建一个子代理；就算之前点过续跑也按新建走">＋ 创建新的子代理</button></div>
     </div>
     <div id="q-model-note" class="tip" style="margin:2px 0 0"></div>
     <div id="q-resume" class="tip" hidden style="margin:4px 0 0"></div>
+    <div id="q-new-note" class="tip" hidden style="margin:4px 0 0"></div>
     <p class="tip" style="margin:4px 0 0">这里的模型来自 WhaleLife 的「模型服务」配置；没有想要的模型，去 WL 的模型服务里添加 provider 和对话模型（或让你的 AI 帮你调 <code>/api/model-config</code> 加），加好后再回这里选。<a class="linkbtn" data-wl-hash="models" href="/#models" target="_top"><b>打开模型服务 →</b></a></p>
     <label class="f" for="q-task">任务说明</label>
     <textarea id="q-task" placeholder="例如：读 E:\\whalelife-main\\README.md，用三句话总结"></textarea>
@@ -273,6 +285,8 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
 const $ = (id) => document.getElementById(id);
 const API = "/plugins/buddy-credits/subagent";
 const DEFAULT_TOOLS = ${JSON.stringify(HANDS_TOOLS)};
+// 续跑链分组：lib/resume-chain.mjs 的纯函数直接内联（同一份代码，不手抄、不会走样）
+${chainFnsSrc}
 let STATE = null, SELECTED = null, FILTER = "all", TIMER = null, PROC_TIMER = null;
 // 卡片里的「过程」框是常驻节点：1.8s 轮询重绘 cards 时不能重新建它，否则展开的过程会被缩回去
 let procBox = null;
@@ -343,61 +357,98 @@ function renderStats() {
   $("db-msg").textContent = dbMsg;
 }
 
-function cardHtml(r) {
-  const t = r.label || (r.task || "").slice(0, 40);
+// 一张卡 = 一条「续跑链」（同一串 resume 归成一张卡，用最新那条的状态/耗时/摘要显示）。
+// chain: { id(=最新那条 id), rootId, latest, root, runs[旧→新], size }
+function cardHtml(chain) {
+  var r = chain.latest;
+  var chainSel = chain.runs.some(function (x) { return x.id === SELECTED; });
+  var t = r.label || (r.task || "").slice(0, 40);
   // 跑着的卡片：用时是「此刻 - 开始」，每 1.8 秒轮询都会变 —— 不能进 html（否则签名每次不同，
   // 卡片整张重建 = 页面还在抖）。这里只放一个占位 span，文本由 1 秒定时器原地改。
-  const live = r.durationMs == null && r.started && (r.status === "running" || r.status === "queued");
-  const dur = r.durationMs != null ? fmtMs(r.durationMs) : (live ? "" : (r.started ? fmtMs(Date.now() - r.started) : "—"));
-  const durHtml = live
+  var live = r.durationMs == null && r.started && (r.status === "running" || r.status === "queued");
+  var dur = r.durationMs != null ? fmtMs(r.durationMs) : (live ? "" : (r.started ? fmtMs(Date.now() - r.started) : "—"));
+  var durHtml = live
     ? '<span class="el" data-since="' + esc(String(r.started)) + '">…</span>'
     : esc(dur);
-  const prog = r.status === "running" ? ("第 " + (r.steps || 0) + "/" + (r.maxSteps || 0) + " 步") : ("步 " + (r.steps || 0));
-  const tok = r.usage ? (fmtK(r.usage.total || 0) + " tok") : "";
-  const acts = [];
+  var prog = r.status === "running" ? ("第 " + (r.steps || 0) + "/" + (r.maxSteps || 0) + " 步") : ("步 " + (r.steps || 0));
+  var tok = r.usage ? (fmtK(r.usage.total || 0) + " tok") : "";
+  var acts = [];
   if (r.status === "running" || r.status === "queued") acts.push('<button data-stop="' + esc(r.id) + '">停止</button>');
   else {
-    acts.push('<button data-open="' + esc(r.id) + '">' + (SELECTED === r.id ? "收起" : "看过程") + '</button>');
-    // 能续跑的才给「续跑」：服务端 resumable = 已结束 & 不是豆包 & 真的留下了 .messages.json
-    if (r.resumable) acts.push('<button data-resume="' + esc(r.id) + '" title="接着这次的上下文再派一个（同一个代理接着聊，不是新开）">续跑</button>');
+    acts.push('<button data-open="' + esc(r.id) + '">' + (chainSel ? "收起" : "看过程") + '</button>');
+    // 续跑：只接这一串**最新那条已结束**的 run（不是根、不是随手点到的旧 id）
+    var rt = resumeTargetOfChain(chain);
+    if (!rt.blocked) acts.push('<button data-resume="' + esc(rt.id) + '" title="接着这一串最新那次（' + esc(rt.id) + '）继续聊；同一个代理接着干，不是新开">续跑 · ' + esc(String(rt.id).slice(-6)) + '</button>');
+    else if (rt.id && chain.size > 1) acts.push('<button data-resume-blocked="' + esc(rt.reason) + '" disabled title="' + esc(rt.reason) + '">续跑不可用</button>');
     acts.push('<button data-del="' + esc(r.id) + '">删除</button>');
   }
-  const fromHtml = r.resume ? ' · <span title="接着 ' + esc(r.resume) + ' 的上下文跑的">续 ' + esc(String(r.resume).slice(-6)) + '</span>' : '';
-  return '<div class="card' + (SELECTED === r.id ? " on" : "") + '" data-card="' + esc(r.id) + '">'
-    + '<div class="t"><span class="badge st-' + esc(r.status) + '">' + esc(ST[r.status] || r.status) + '</span>' + esc(t) + '</div>'
-    + '<div class="m">' + esc(r.model || "") + ' · ' + esc(prog) + ' · ' + durHtml + (tok ? " · " + esc(tok) : "") + (r.mode === "workspace-write" ? " · 可写" : " · 只读") + fromHtml + '</div>'
-    + '<div class="acts">' + acts.join("") + '</div></div>';
+  // 链徽标：共 N 次（N>1 才显示）
+  var chainBadge = chain.size > 1 ? ' <span class="cbadge" title="这一串是续跑接着来的（旧记录都还在，展开能看历次）">共 ' + chain.size + ' 次</span>' : '';
+  // 展开历次（旧 → 新，最新那条单独标出来）
+  var histHtml = "";
+  if (CHAIN_OPEN && chain.size > 1) {
+    var rows = chain.runs.map(function (x, i) {
+      var isLast = i === chain.size - 1;
+      var when = x.started ? new Date(x.started).toLocaleTimeString() : "—";
+      var dtxt = x.durationMs != null ? fmtMs(x.durationMs) : (x.status === "running" || x.status === "queued" ? "进行中" : "—");
+      return '<div class="chist-row' + (isLast ? " now" : "") + (x.id === SELECTED ? " sel" : "") + '" data-hist="' + esc(x.id) + '">'
+        + '<button class="linkbtn" data-open="' + esc(x.id) + '" title="看这次的过程">' + esc(x.id) + '</button>'
+        + ' <span class="badge st-' + esc(x.status) + '">' + esc(ST[x.status] || x.status) + '</span>'
+        + ' <span class="hd">' + esc(when) + ' · ' + esc(dtxt) + (x.model ? ' · ' + esc(x.model) : '') + '</span>'
+        + (isLast ? ' <span class="pill">最新</span>' : '')
+        + '</div>';
+    }).join("");
+    histHtml = '<div class="chist">' + rows + '</div>';
+  }
+  var toggle = chain.size > 1
+    ? '<button class="linkbtn chist-toggle" data-chain="' + esc(chain.id) + '" title="展开/收起这一串历次运行">' + (CHAIN_OPEN ? "收起历次" : "历次 " + chain.size + " 次") + '</button>'
+    : "";
+  return '<div class="card' + (chainSel ? " on" : "") + '" data-card="' + esc(r.id) + '" data-chain="' + esc(chain.id) + '">'
+    + '<div class="t"><span class="badge st-' + esc(r.status) + '">' + esc(ST[r.status] || r.status) + '</span>' + esc(t) + chainBadge + '</div>'
+    + '<div class="m">' + esc(r.model || "") + ' · ' + esc(prog) + ' · ' + durHtml + (tok ? " · " + esc(tok) : "") + (r.mode === "workspace-write" ? " · 可写" : " · 只读") + '</div>'
+    + '<div class="acts">' + acts.join("") + toggle + '</div>'
+    + histHtml
+    + '</div>';
 }
+
 // 1.8 秒轮询每次都会 paint()。原来 renderCards() 无条件重写 cards.innerHTML，
 // 数据一个字没变也把全部卡片节点拆了重建 —— 布局反复重算，页面就抖，滚动/悬停/选中的卡也跟着乱。
 // 现在：先把「这次要画什么」拼成签名，跟上次一样就直接 return，一个 DOM 都不碰；
 // 只有真的变了才动，而且尽量复用没变的卡片节点（只换变了的那张）。
 let CARDS_SIG = "";
+let CHAIN_OPEN = false;   // 链的「历次」展开状态（页面级，一个开关够用）
 const CARD_SIGS = new Map();   // 单张卡：id -> 渲染签名
-function cardSigOf(r, html) {
-  return [r.id, r.status, r.steps || 0, r.maxSteps || 0, (r.usage && r.usage.total) || 0,
-    r.started || 0, r.durationMs == null ? "" : r.durationMs, r.label || "", r.model || "", r.mode || "", html].join("\u0002");
+function cardSigOf(chain, html) {
+  var r = chain.latest || {};
+  return [chain.id, chain.size || 0, chainSignature(chain), r.id, r.status, r.steps || 0, r.maxSteps || 0, (r.usage && r.usage.total) || 0,
+    r.started || 0, r.durationMs == null ? "" : r.durationMs, r.label || "", r.model || "", r.mode || "", SELECTED === r.id ? "1" : "0", html].join("\u0002");
+}
+/** 找到「包含 SELECTED 这条 run」的那张卡：卡片 data-card 是链里最新那条的 id，
+ *  旧 run 只有 data-hist 行里有它的 id。找不到就返回 null。 */
+function cardForSelected(box) {
+  if (!SELECTED) return null;
+  var direct = box.querySelector('[data-card="' + SELECTED + '"]');
+  if (direct) return direct;
+  var row = box.querySelector('[data-hist="' + SELECTED + '"]');
+  if (row) return row.closest(".card");
+  return null;
 }
 function renderCards() {
-  const runs = (STATE && STATE.runs) || [];
-  const done = runs.filter((r) => r.status === "completed");
-  const failed = runs.filter((r) => !["completed", "running", "queued"].includes(r.status));
-  let list = runs;
-  if (FILTER === "running") list = runs.filter((r) => r.status === "running" || r.status === "queued");
-  if (FILTER === "done") list = done;
-  if (FILTER === "failed") list = failed;
+  var runs = (STATE && STATE.runs) || [];
+  // 先按 resume 指针归成一串串的链（防环 / 缺父当根 / 孤儿独立一串，旧记录不丢）
+  var chains = filterChains(groupRunsByResume(runs), FILTER);
 
-  const box = $("cards");
+  var box = $("cards");
   // 先把要渲染的内容都算出来（不碰 DOM）
-  const want = list.map((r) => ({ id: r.id, html: cardHtml(r) }));
-  want.forEach((w) => { w.sig = cardSigOf(list.find((r) => r.id === w.id), w.html); });
-  const sig = [FILTER, SELECTED || "", want.map((w) => w.id + ":" + w.sig).join("~")].join("\u0003");
+  var want = chains.map(function (ch) { return { id: ch.id, html: cardHtml(ch) }; });
+  want.forEach(function (w) { w.sig = cardSigOf(chains.find(function (c) { return c.id === w.id; }), w.html); });
+  var sig = [FILTER, SELECTED || "", CHAIN_OPEN ? "1" : "0", want.map(function (w) { return w.id + ":" + w.sig; }).join("~")].join("\u0003");
   if (sig === CARDS_SIG) {
     // 没变：卡片区一个 DOM 都不碰。但过程框可能是刚被 selectCard 新建/还没挂进卡片的，
     // 这里只做「挂到选中的那张卡」这一件事（不重建任何卡片）。
     if (procBox) {
-      const card = SELECTED ? box.querySelector('[data-card="' + SELECTED + '"]') : null;
-      if (card) { if (procBox.parentNode !== card) card.appendChild(procBox); procBox.hidden = false; }
+      var card0 = cardForSelected(box);
+      if (card0) { if (procBox.parentNode !== card0) card0.appendChild(procBox); procBox.hidden = false; }
       else if (procBox.parentNode) { procBox.hidden = true; }
     }
     return;
@@ -405,29 +456,30 @@ function renderCards() {
   CARDS_SIG = sig;
 
   // 真变了：尽量复用节点 —— 内容没变的卡直接把原节点搬过去，只有变了的才新建
-  const old = new Map();
-  [...box.children].forEach((el) => { const id = el.getAttribute && el.getAttribute("data-card"); if (id) old.set(id, el); });
+  var old = new Map();
+  Array.prototype.forEach.call(box.children, function (el) { var id = el.getAttribute && el.getAttribute("data-card"); if (id) old.set(id, el); });
   if (procBox && procBox.parentNode) procBox.parentNode.removeChild(procBox);   // 过程框是常驻节点，先摘下来免得被一起清掉
 
-  const nodes = want.map((w) => {
-    const prev = old.get(w.id);
+  var nodes = want.map(function (w) {
+    var prev = old.get(w.id);
     if (prev && CARD_SIGS.get(w.id) === w.sig) return prev;          // 内容没变 → 复用原节点
-    const tpl = document.createElement("template");
+    var tpl = document.createElement("template");
     tpl.innerHTML = w.html;
     return tpl.content.firstElementChild;
   });
   box.replaceChildren(...nodes);
   CARD_SIGS.clear();
-  want.forEach((w) => CARD_SIGS.set(w.id, w.sig));
-  $("cards-empty").style.display = list.length ? "none" : "";
+  want.forEach(function (w) { CARD_SIGS.set(w.id, w.sig); });
+  $("cards-empty").style.display = chains.length ? "none" : "";
 
   // 过程框挂回选中的卡片；滚动位置不受影响（节点没重建，只是换了父节点）
   if (procBox) {
-    const card = SELECTED ? box.querySelector('[data-card="' + SELECTED + '"]') : null;
-    if (card) { card.appendChild(procBox); procBox.hidden = false; }
+    var card1 = cardForSelected(box);
+    if (card1) { card1.appendChild(procBox); procBox.hidden = false; }
     else { procBox.hidden = true; }
   }
 }
+
 // 跑着的卡片用时：每 1 秒原地改文本节点（不重建卡片、不动签名）
 function tickElapsed() {
   document.querySelectorAll("#cards [data-since]").forEach((el) => {
@@ -462,8 +514,9 @@ async function load() {
   if (DEEP_RUN && !DEEP_DONE && STATE && STATE.runs && STATE.runs.some((r) => r.id === DEEP_RUN)) {
     DEEP_DONE = true;
     showDeepBanner();
+    if (!$("cards").querySelector('[data-card="' + DEEP_RUN + '"]')) CHAIN_OPEN = true;
     selectCard(DEEP_RUN);
-    const card = $("cards").querySelector('[data-card="' + DEEP_RUN + '"]');
+    const card = cardForSelected($("cards"));
     if (card && card.scrollIntoView) card.scrollIntoView({ block: "center" });
   } else if (DEEP_RUN && !DEEP_DONE) {
     showDeepBanner();
@@ -525,75 +578,129 @@ function showDeepBanner() {
   el.hidden = false;
   el.innerHTML = '正在看 <b>' + esc(DEEP_RUN) + '</b> 的过程（从对话点过来的）。<a class=\"linkbtn\" href=\"' + WL_HOME + '#chat\" target=\"_top\">← 回到对话</a>';
 }
-// 续跑：点卡片上的（续跑）→ 把 id 记下来，页面顶上的提示条说明「这次是接着谁跑」，再点运行即提交。
+// 续跑：点卡片上的「续跑」→ 记下要接的那条 id，页面上出现独立的续跑条 + 单独按钮「继续这一串」；
+// 主按钮「创建新的子代理」永远是全新上下文，不看这里。两者是分开的动作。
 let RESUME_FROM = "";
+let RESUME_STASH = "";      // 点续跑时暂时收起来的输入框旧文字（取消续跑/切回新建时还原）
 function showResumeBanner() {
   const el = $("q-resume");
   if (!el) return;
   if (!RESUME_FROM) { el.hidden = true; el.innerHTML = ""; return; }
   el.hidden = false;
-  el.innerHTML = '接着 <b>' + esc(RESUME_FROM) + '</b> 的对话历史跑（同一个代理接着聊；任务说明可以留空，也可以只写这次要接着做的话）'
+  el.innerHTML = '别人：接着 <b>' + esc(RESUME_FROM) + '</b> 的对话历史（同一个代理接着聊）。'
+    + ' <button type="button" id="q-resume-go" class="primary" title="接着 ' + esc(RESUME_FROM) + ' 继续，不是新开">继续这一串（接着 ' + esc(String(RESUME_FROM).slice(-6)) + '）</button>'
     + ' <button type="button" id="q-resume-clear">取消续跑</button>';
+  const go = $("q-resume-go");
+  if (go) go.onclick = () => { void submitRun({ resumeFrom: RESUME_FROM }); };
   const btn = $("q-resume-clear");
-  if (btn) btn.onclick = () => { RESUME_FROM = ""; showResumeBanner(); };
+  if (btn) btn.onclick = () => { RESUME_FROM = ""; showResumeBanner(); $("q-task").placeholder = "例如：读 E:\\whalelife-main\\README.md，用三句话总结"; };
 }
-$("q-go").onclick = async () => {
+// 切回全新上下文时给一句提示（用户之前点过续跑、现在决定新建）
+function showNewNote(text) {
+  const el = $("q-new-note");
+  if (!el) return;
+  if (!text) { el.hidden = true; el.textContent = ""; return; }
+  el.hidden = false; el.textContent = text;
+}
+/** 提交一次运行。resumeFrom 为空 = 全新上下文（创建新子代理）；有值 = 接着那条续跑。 */
+async function submitRun(opts) {
+  const resumeFrom = (opts && opts.resumeFrom) || "";
   const task = $("q-task").value.trim();
-  // 续跑时任务可以空（接着上次那段往下走）；新开一条必须写
-  if (!task && !RESUME_FROM) { $("q-msg").textContent = "先写任务说明"; return; }
+  if (!task && !resumeFrom) { $("q-msg").textContent = "新建子代理要先写任务说明"; return; }
   const body = {
     task, model: $("q-model").value, mode: $("q-mode").value,
     max_steps: Number($("q-steps").value) || undefined,
-    ...(RESUME_FROM ? { resume: RESUME_FROM } : {}),
+    ...(resumeFrom ? { resume: resumeFrom } : {}),
   };
   $("q-go").disabled = true;
-  $("q-msg").textContent = "已提交…";
+  const rgo = $("q-resume-go"); if (rgo) rgo.disabled = true;
+  $("q-msg").textContent = resumeFrom ? ("接着 " + String(resumeFrom).slice(-6) + " 续跑，已提交…") : "新建子代理，已提交…";
   try {
     const j = await post("/run", body);
     if (!j.ok) { $("q-msg").textContent = "失败：" + (j.error || "未知"); return; }
-    $("q-msg").textContent = "运行 " + j.id + "（" + j.model + "）" + (j.resume ? "，接着 " + j.resume : "");
+    $("q-msg").textContent = (j.resume ? ("续跑 " + j.id + "（接着 " + j.resume + "）") : ("新建 " + j.id)) + "（" + j.model + "）";
     RESUME_FROM = "";
+    RESUME_STASH = "";
     showResumeBanner();
+    showNewNote("");
     SELECTED = j.id;
     await load();
     $("q-proc").hidden = false;
     watchProc(j.id, $("q-proc"), () => load());
   } catch (e) { $("q-msg").textContent = "失败：" + e.message; }
-  finally { $("q-go").disabled = false; }
+  finally { $("q-go").disabled = false; const r2 = $("q-resume-go"); if (r2) r2.disabled = false; }
+}
+// 主按钮：永远是全新上下文（果断清掉之前点过的续跑选择，别静默续跑）
+$("q-go").onclick = () => {
+  const dropped = RESUME_FROM;
+  RESUME_FROM = "";
+  if (RESUME_STASH !== "" && $("q-task").value === "") $("q-task").value = RESUME_STASH;
+  RESUME_STASH = "";
+  showResumeBanner();
+  showNewNote(dropped ? ("已切回全新上下文（之前选的续跑 " + String(dropped).slice(-6) + " 已取消）") : "");
+  $("q-task").placeholder = "例如：读 E:\\whalelife-main\\README.md，用三句话总结";
+  void submitRun({});
 };
+
 $("filters").onclick = (ev) => {
   const b = ev.target.closest("button[data-f]");
   if (b) { FILTER = b.dataset.f; document.querySelectorAll("#filters button[data-f]").forEach((x) => x.classList.toggle("on", x === b)); renderCards(); return; }
   if (ev.target.id === "clear-done") {
-    post("/clear-finished", {}).then(() => load()).catch(() => {});
+    post("/clear-finished", {}).then(() => { clearProc(); return load(); }).catch(() => {});
+    return;
   }
 };
 $("cards").onclick = async (ev) => {
   const stop = ev.target.closest("button[data-stop]");
   if (stop) { stop.disabled = true; await post("/stop", { id: stop.dataset.stop }).catch(() => {}); await load(); return; }
+  const blocked = ev.target.closest("button[data-resume-blocked]");
+  if (blocked) { $("q-msg").textContent = "续跑不了：" + (blocked.dataset.resumeBlocked || ""); return; }
   const res = ev.target.closest("button[data-resume]");
   if (res) {
+    // 续跑时输入框里上次剩下的字会自动清掉（先存起来，取消续跑能还原）——
+    // 不然每次点续跑都得先手动删一遍旧文字。
+    if (!RESUME_FROM) RESUME_STASH = $("q-task").value;
+    $("q-task").value = "";
     RESUME_FROM = res.dataset.resume;
     showResumeBanner();
     $("q-task").focus();
-    $("q-task").placeholder = "接着这次继续做点什么（可以留空，直接再点运行）";
+    $("q-task").placeholder = "接着这一串继续做点什么（可以留空，直接点上面「继续这一串」）";
     return;
   }
+  const chBtn = ev.target.closest("button[data-chain]");
+  if (chBtn) { CHAIN_OPEN = !CHAIN_OPEN; renderCards(); return; }
   const del = ev.target.closest("button[data-del]");
   if (del) {
     if (!confirm("删掉这条运行记录（含过程轨迹与对话历史，删了就不能再续跑它）？")) return;
-    del.disabled = true; await post("/delete", { id: del.dataset.del }).catch(() => {}); if (SELECTED === del.dataset.del) SELECTED = null; await load(); return;
+    del.disabled = true;
+    const goneId = del.dataset.del;
+    const wasWatching = SELECTED === goneId;
+    await post("/delete", { id: goneId }).catch(() => {});
+    if (wasWatching) clearProc();     // 删的就是正在看的那条 → 过程区一起清，别留着死的事件
+    await load(); return;
+    await load(); return;
   }
   const open = ev.target.closest("button[data-open]");
   if (open) { selectCard(open.dataset.open); return; }
   const card = ev.target.closest(".card");
   if (card) selectCard(card.dataset.card);
 };
+/** 把「过程」区整套清掉：停轮询、收起卡片过程框（连内容一起清）、清空表单里的 #q-proc、取消选中。
+ *  清空已完成 / 删掉正在看的那条之后用它，别让过期的事件还挂在页面上。 */
+function clearProc() {
+  if (PROC_TIMER) { clearInterval(PROC_TIMER); PROC_TIMER = null; }
+  if (procBox) { procBox.hidden = true; procBox.innerHTML = ""; if (procBox.parentNode) procBox.parentNode.removeChild(procBox); }
+  var qp = $("q-proc");
+  if (qp) { qp.hidden = true; qp.innerHTML = ""; }
+  SELECTED = null;
+}
 function ensureProcBox() {
   if (!procBox) { procBox = document.createElement("div"); procBox.className = "proc"; procBox.id = "card-proc"; }
   return procBox;
 }
 function selectCard(id) {
+  // 链里的旧 run 也能点开看过程：卡片上的 data-card 是链里最新那条的 id，
+  // 过程框挂在「包含 id 的那张卡」上。这里 SELECTED 存被点的那条 run 的 id。
   if (SELECTED === id) {
     SELECTED = null;
     if (PROC_TIMER) { clearInterval(PROC_TIMER); PROC_TIMER = null; }
@@ -602,6 +709,8 @@ function selectCard(id) {
     return;
   }
   SELECTED = id;
+  // 点的是链里旧 run（页面还没有哪张卡的 data-card 是它）→ 自动把「历次」摊开，过程框才有地方挂
+  if (!CHAIN_OPEN && !$("cards").querySelector('[data-card="' + id + '"]')) CHAIN_OPEN = true;
   renderCards();                       // 里面已经把 procBox 挂回这张卡了
   const box = ensureProcBox();
   watchProc(id, box, null);
