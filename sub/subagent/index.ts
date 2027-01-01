@@ -7,7 +7,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { renderRunnerPage } from "./lib/page.mjs";
-import { normalizeConfig, validateConfigInput, MAX_STEPS } from "./lib/config.mjs";
+import { normalizeConfig, validateConfigInput, MAX_STEPS, HANDS_TOOLS } from "./lib/config.mjs";
+import { toolCatalog, isWriteToolName, TOOL_LABELS } from "./lib/tool-labels.mjs";
 import { RunStore, newRunId, validRunId, summarize, truncateBytes } from "./lib/store.mjs";
 import { runLoop, buildSystemPrompt } from "./lib/loop.mjs";
 import { doubaoStatus, doubaoAsk, doubaoCheckin, doubaoCheckinStatus, launchDoubao } from "./lib/doubao.mjs";
@@ -170,16 +171,30 @@ export async function apply(ctx: Context) {
   };
 
   // ── 工具清单：只把本次允许的工具给模型 ──────────────
+  /** 宿主现在真装了的工具名（原来是「手」的 5 个，0.1.37 起是全部）。 */
   const handsAvailable = () => {
     try {
       const list = ctx.tools.list();
       return Array.isArray(list) ? list.map((t: any) => t?.function?.name).filter(Boolean) : [];
     } catch { return []; }
   };
-  /** 只读模式下永远不给写文件/跑命令的工具——模型连看都看不到，也不会执行。 */
-  const WRITE_TOOLS = ["hands_write", "hands_run", "hands_node"];
+  /** 宿主现在的全部工具：name + description（页面里当中文短名/提示用）。 */
+  const installedTools = (): Array<{ name: string; description: string }> => {
+    try {
+      const list = ctx.tools.list();
+      if (!Array.isArray(list)) return [];
+      return list
+        .map((t: any) => ({ name: String(t?.function?.name ?? "").trim(), description: String(t?.function?.description ?? "") }))
+        .filter((t: any) => t.name);
+    } catch { return []; }
+  };
+  /** 只读模式：永远不给写类工具——模型连看都看不到，也不会执行。
+   *  0.1.37 起白名单可以挂任意工具（不只是 hands_*），写类的判断挪到 lib/tool-labels.mjs 的 isWriteToolName：
+   *  原来那三条 hands_write / hands_run / hands_node 一定算，另外再加「画图/发消息/写盘」那一类名字特征。 */
+  const WRITE_TOOLS = ["hands_write", "hands_run", "hands_node"];   // 保留导出给旧断言/日志用
+  const isWriteTool = (name: string) => isWriteToolName(name);
   const toolsForMode = (names: string[], mode: string) =>
-    mode === "workspace-write" ? [...names] : names.filter((n) => !WRITE_TOOLS.includes(n));
+    mode === "workspace-write" ? [...names] : names.filter((n) => !isWriteToolName(n));
   const toolDefs = (names: string[]) => {
     const all = new Map<string, any>();
     for (const t of (ctx.tools.list() || [])) {
@@ -355,7 +370,7 @@ export async function apply(ctx: Context) {
             onMessages: async (msgs: any[]) => { await store.saveMessages(run.id, msgs); },
             callTool: async (name: string, args: any) => {
               // 只读模式兜底：模型就算自己编出写工具也不执行
-              if (run.mode !== "workspace-write" && WRITE_TOOLS.includes(name)) {
+              if (run.mode !== "workspace-write" && isWriteToolName(name)) {
                 return { ok: false, result: `当前是只读模式，不允许调用 ${name}。要写文件/跑命令请在派活时给 mode="workspace-write"。` };
               }
               // 走宿主工具：permission 用主会话的权限档，危险级交给宿主判定
@@ -429,8 +444,12 @@ export async function apply(ctx: Context) {
     if (!pick.ok) return { error: pick.error };
     const id = newRunId();
     const mode = args?.mode === "workspace-write" || args?.mode === "write" ? "workspace-write" : (args?.mode === "read-only" ? "read-only" : cfg.defaultMode);
-    const tools = Array.isArray(args?.tools) && args.tools.length
-      ? [...new Set(args.tools.map(String).filter((t: string) => cfg.allowedTools.includes(t) || ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node"].includes(t)))]
+    // 0.1.37：tools 参数只能从「设置里的白名单」里挑（不再额外硬编码那 5 个 hands）。
+    // 传了白名单外的名字 → 直接忽略（不报错，老调用方照旧）；没传 → 用整份白名单。
+    const wanted = Array.isArray(args?.tools) ? args.tools.map(String).map((t: string) => t.trim()).filter(Boolean) : [];
+    const allowedInCfg = new Set(cfg.allowedTools);
+    const tools = wanted.length
+      ? [...new Set(wanted.filter((t: string) => allowedInCfg.has(t)))]
       : [...cfg.allowedTools];
     const maxSteps = Number.isFinite(Number(args?.max_steps)) ? Math.min(MAX_STEPS, Math.max(1, Math.trunc(Number(args.max_steps)))) : cfg.maxSteps;
     const run: Run = {
@@ -559,9 +578,9 @@ export async function apply(ctx: Context) {
         task: { type: "string", description: "要子代理做的具体任务，越清楚越好" },
         label: { type: "string", description: "短标题（可选，页面显示用）" },
         model: { type: "string", description: "模型配置 ID（可选，省略用设置里的默认模型；可用 doubao 走豆包桌面端；让豆包画图/生图就用它这个 model，不用 draw）" },
-        max_steps: { type: "integer", description: "最多几步（1–120，默认用设置里的 maxSteps；放开步数只是别让它走到一半被喊停，活还是尽量一次看完就收）" },
+        max_steps: { type: "integer", description: "最多几步（1–500，默认用设置里的 maxSteps；放开步数只是别让它走到一半被喊停，活还是尽量一次看完就收）" },
         mode: { type: "string", description: "read-only（默认，只读）或 workspace-write（可写）" },
-        tools: { type: "array", items: { type: "string" }, description: "本次允许的工具名（可选，省略用设置里的）" },
+        tools: { type: "array", items: { type: "string" }, description: "本次允许的工具名（可选，省略用设置里的白名单全部）。从设置页勾的那份白名单里挑；白名单外的名字会被忽略。只读模式下写类工具（写文件/跑命令/画图/发消息）一律不给" },
         wait: { type: "boolean", description: "true（默认）同步等结果；false 立刻返回 id，结果稍后自己查" },
         loop: { type: "string", description: "自我迭代（selfcare/loop）的 loop id：这次跑完自动调 loop_round 记一轮（by=子代理、did=标题+状态、result=最终结果）。用了它主会话就别再自己调 loop_round" },
         wake: { type: ["boolean", "string"], description: "跑完要不要叫醒 WL（selfcare/wake 的 fire）。不传：听设置 wakeOnDone（默认关）；true：叫醒；false：不叫；也可以直接填分页 id" },
@@ -767,13 +786,25 @@ export async function apply(ctx: Context) {
       const rows = await listAll();
       const has = await store.messagesIndex();
       const models = chatModels().map((m: any) => ({ id: m.id, name: m.name, model: m.model }));
-      const hands = ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node"].filter((n) => handsAvailable().includes(n));
+      const hands = HANDS_TOOLS.filter((n: string) => handsAvailable().includes(n));
+      // 0.1.37：把「宿主现在的全部工具」连中文短名一起给页面（页面只负责画，不自己猜/不写死中文）
+      const allTools = installedTools();
+      const installedNames = new Set(allTools.map((t) => t.name));
+      const catalog = toolCatalog(allTools, cfg.allowedTools, installedNames);
       json(res, 200, {
         ok: true,
         at: Date.now(),
         config: cfg,
         models,
         hands: { installed: hands.length > 0, tools: hands },
+        tools: {
+          total: allTools.length,
+          cards: catalog.cards,                       // [{name,label,desc,group,write,selected,installed}]
+          groups: catalog.groups,                     // [{id,title}]
+          selected: cfg.allowedTools,                 // 设置里的白名单（含当前没装的）
+          selectedCount: cfg.allowedTools.length,
+          labels: TOOL_LABELS,                        // 内置中文短名表（页面判断「有没有中文」用得上）
+        },
         running: rows.filter((r) => r.status === "running").length,
         queued: rows.filter((r) => r.status === "queued").length,
         maxConcurrent: cfg.maxConcurrent,

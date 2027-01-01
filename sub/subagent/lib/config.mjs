@@ -3,8 +3,15 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 
-/** 「手」插件提供的工具名（可选依赖，运行时探测）。 */
+/** 「手」插件提供的工具名（可选依赖，运行时探测）。
+ *  0.1.37 起：这 5 个**只是默认白名单**，不再是 allowedTools 的唯一合法值——
+ *  设置里可以从宿主当前所有工具里任挑（见 lib/tool-labels.mjs 与 index.ts 的 toolCatalog）。 */
 export const HANDS_TOOLS = ["hands_list", "hands_read", "hands_write", "hands_run", "hands_node"];
+/** 工具名样式：字母开头的小写标识符，最长 64。校验只认这个，不认「是不是宿主认识的名字」——
+ *  白名单里可以先留着一个暂时没装的工具（换插件/换机子也能用那份配置）。 */
+export const TOOL_NAME_RE = /^[a-z][a-z0-9_.:-]{1,63}$/;
+/** 白名单最多多少个（防手滑贴一整页 JSON）。 */
+export const MAX_ALLOWED_TOOLS = 200;
 /** 只读档位默认给这三件（hands 里 danger=safe 的那几个）。 */
 export const READONLY_TOOLS = ["hands_list", "hands_read"];
 
@@ -13,7 +20,11 @@ export const DOUBAO_DEFAULT_PORT = 9223;
 
 /** 最大步数的硬上限（设置里的 maxSteps 与单次 max_steps 都夹在 1–MAX_STEPS）。
  *  写在一处，别在 index.ts / page.mjs 各抄一个数字，改漏一处就出现「能设不能跑」。 */
-export const MAX_STEPS = 120;
+export const MAX_STEPS = 500;
+/** 总超时的硬上限（秒）：10–MAX_TIMEOUT_SEC，默认 DEFAULTS.timeoutSec。 */
+export const MAX_TIMEOUT_SEC = 7200;
+/** 并发上限的硬上限：1–MAX_CONCURRENT，默认 DEFAULTS.maxConcurrent。 */
+export const MAX_CONCURRENT = 12;
 
 export const DEFAULT_SYSTEM_PROMPT = [
   "你是 WhaleLife 的子代理：在一个独立上下文里替主对话把一件事干完，然后把结果交回去。",
@@ -61,25 +72,42 @@ const intIn = (v, lo, hi, fallback) => {
   return Math.min(hi, Math.max(lo, i));
 };
 const strList = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
+/** 工具名清单清洗：去空白、去重（保序）、只留写法合法的、封顶 MAX_ALLOWED_TOOLS。 */
+export function cleanToolList(v) {
+  const raw = Array.isArray(v) ? v : (typeof v === "string" ? v.split(/[\n,]/) : []);
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const t = str(item);
+    if (!t || seen.has(t)) continue;
+    if (!TOOL_NAME_RE.test(t)) continue;
+    seen.add(t);
+    out.push(t);
+    if (out.length >= MAX_ALLOWED_TOOLS) break;
+  }
+  return out;
+}
 const hhmm = (v) => (/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(str(v)) ? str(v) : "08:00");
 
 /** 读进来的 config.json 也许缺字段、写错类型；一律收成合法值，绝不保留非法值。 */
 export function normalizeConfig(raw) {
   const r = raw && typeof raw === "object" ? raw : {};
   const d = r.doubao && typeof r.doubao === "object" ? r.doubao : {};
-  const tools = strList(r.allowedTools).filter((t) => HANDS_TOOLS.includes(t));
+  // 0.1.37：不再把 allowedTools 砍成 HANDS_TOOLS（老配置照样通，任意外来工具也收）
+  const tools = cleanToolList(r.allowedTools);
   return {
     defaultModel: str(r.defaultModel),
     fallbackModels: [...new Set(strList(r.fallbackModels))],
     maxSteps: intIn(r.maxSteps, 1, MAX_STEPS, DEFAULTS.maxSteps),
-    timeoutSec: intIn(r.timeoutSec, 10, 1800, DEFAULTS.timeoutSec),
+    timeoutSec: intIn(r.timeoutSec, 10, MAX_TIMEOUT_SEC, DEFAULTS.timeoutSec),
     maxOutputBytes: intIn(r.maxOutputBytes, 1000, 200000, DEFAULTS.maxOutputBytes),
     defaultMode: r.defaultMode === "workspace-write" ? "workspace-write" : "read-only",
     allowedRoots: [...new Set(strList(r.allowedRoots))],
-    maxConcurrent: intIn(r.maxConcurrent, 1, 5, DEFAULTS.maxConcurrent),
+    maxConcurrent: intIn(r.maxConcurrent, 1, MAX_CONCURRENT, DEFAULTS.maxConcurrent),
     maxRuns: intIn(r.maxRuns, 1, 500, DEFAULTS.maxRuns),
     // 显式给了空数组 = 一个工具都不给（只读问答档）；没给这个字段 = 默认全给
-    allowedTools: Array.isArray(r.allowedTools) ? tools : [...HANDS_TOOLS],
+    // 0.1.37：数组或字符串都收（字符串按行/逗号切）；没给这个字段 = 默认 5 个 hands
+    allowedTools: r.allowedTools === undefined || r.allowedTools === null ? [...HANDS_TOOLS] : tools,
     systemPrompt: typeof r.systemPrompt === "string" ? r.systemPrompt : "",
     wakeOnDone: r.wakeOnDone === true,
     wakeProfile: str(r.wakeProfile).slice(0, 64),
@@ -114,7 +142,7 @@ export function validateConfigInput(input, current) {
   }
   if ("timeoutSec" in src) {
     const n = Number(src.timeoutSec);
-    if (!Number.isFinite(n) || n < 10 || n > 1800) errors.push("超时要 10 到 1800 秒");
+    if (!Number.isFinite(n) || n < 10 || n > MAX_TIMEOUT_SEC) errors.push(`超时要 10 到 ${MAX_TIMEOUT_SEC} 秒`);
     else out.timeoutSec = Math.trunc(n);
   }
   if ("maxOutputBytes" in src) {
@@ -132,7 +160,7 @@ export function validateConfigInput(input, current) {
   }
   if ("maxConcurrent" in src) {
     const n = Number(src.maxConcurrent);
-    if (!Number.isFinite(n) || n < 1 || n > 5) errors.push("并发上限要 1 到 5");
+    if (!Number.isFinite(n) || n < 1 || n > MAX_CONCURRENT) errors.push(`并发上限要 1 到 ${MAX_CONCURRENT}`);
     else out.maxConcurrent = Math.trunc(n);
   }
   if ("maxRuns" in src) {
@@ -141,10 +169,17 @@ export function validateConfigInput(input, current) {
     else out.maxRuns = Math.trunc(n);
   }
   if ("allowedTools" in src) {
-    const raw = Array.isArray(src.allowedTools) ? src.allowedTools : [];
-    const bad = raw.filter((t) => !HANDS_TOOLS.includes(str(t)));
-    if (bad.length) errors.push("未知工具：" + bad.join("、"));
-    out.allowedTools = [...new Set(raw.map(str).filter((t) => HANDS_TOOLS.includes(t)))];
+    // 0.1.37：不再限定「必须是那 5 个 hands 工具」。只校验：是字符串、写法像工具名、去重、封顶。
+    // 白名单里留着当前没装的工具是允许的（换了插件/换机子那份配置还能用）。
+    const raw = Array.isArray(src.allowedTools)
+      ? src.allowedTools
+      : (typeof src.allowedTools === "string" ? src.allowedTools.split(/[\n,]/) : []);
+    const bad = raw.map(str).filter((t) => t && !TOOL_NAME_RE.test(t));
+    if (bad.length) errors.push("工具名写法不对：" + bad.slice(0, 5).join("、"));
+    // 先按「不限量」数一遍（cleanToolList 会自己封顶，拿它比不出超没超）
+    const uniqCount = new Set(raw.map(str).filter((t) => t && TOOL_NAME_RE.test(t))).size;
+    if (uniqCount > MAX_ALLOWED_TOOLS) errors.push(`工具勾太多了（${uniqCount} 个，上限 ${MAX_ALLOWED_TOOLS} 个）`);
+    out.allowedTools = cleanToolList(raw);
   }
   if ("systemPrompt" in src) out.systemPrompt = typeof src.systemPrompt === "string" ? src.systemPrompt : "";
   if ("wakeOnDone" in src) out.wakeOnDone = src.wakeOnDone === true;

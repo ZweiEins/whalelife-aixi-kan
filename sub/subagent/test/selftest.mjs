@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { normalizeConfig, validateConfigInput, DEFAULTS, HANDS_TOOLS, MAX_STEPS } from "../lib/config.mjs";
+import { normalizeConfig, validateConfigInput, DEFAULTS, HANDS_TOOLS, MAX_STEPS, MAX_TIMEOUT_SEC, MAX_CONCURRENT } from "../lib/config.mjs";
 import { runLoop, buildSystemPrompt } from "../lib/loop.mjs";
 import { RunStore, newRunId, validRunId, truncateBytes, summarize, fitMessages, MAX_MESSAGES_BYTES } from "../lib/store.mjs";
 
@@ -32,33 +32,69 @@ await check("默认配置：只读、12 步、2 并发、全部工具", () => {
 });
 await check("非法值收成合法值，不保留脏数据", () => {
   const c = normalizeConfig({ maxSteps: 999, timeoutSec: -1, maxConcurrent: 99, maxRuns: 0, defaultMode: "hack", allowedTools: ["hands_read", "nope"], doubao: { port: "abc" } });
-  assert.equal(c.maxSteps, 120);
+  assert.equal(c.maxSteps, 500);
   assert.equal(c.timeoutSec, 10);
-  assert.equal(c.maxConcurrent, 5);
+  assert.equal(c.maxConcurrent, 12);   // 0.1.37：并发上限抬到 12
   assert.equal(c.maxRuns, 1);
   assert.equal(c.defaultMode, "read-only");
-  assert.deepEqual(c.allowedTools, ["hands_read"]);
+  // 0.1.37：未知工具不再被砍掉（白名单可以挂任意宿主工具），只做去重/写法过滤
+  assert.deepEqual(c.allowedTools, ["hands_read", "nope"]);
   assert.equal(c.doubao.port, 9223);
 });
 await check("空工具数组 = 一个工具都不给", () => {
   assert.deepEqual(normalizeConfig({ allowedTools: [] }).allowedTools, []);
 });
 await check("保存校验：越界数值报错", () => {
-  const r = validateConfigInput({ maxSteps: 0, timeoutSec: 5, maxConcurrent: 9, doubao: { checkinTime: "25:00" } }, DEFAULTS);
+  const r = validateConfigInput({ maxSteps: 0, timeoutSec: 5, maxConcurrent: 13, doubao: { checkinTime: "25:00" } }, DEFAULTS);
   assert.equal(r.ok, false);
   assert.ok(r.errors.length >= 4);
 });
-await check("步数上限：常量与三处用法一致（1–120），正是 120 与 121 的边界", () => {
-  assert.equal(MAX_STEPS, 120);
-  assert.equal(normalizeConfig({ maxSteps: 120 }).maxSteps, 120);
-  assert.equal(normalizeConfig({ maxSteps: 121 }).maxSteps, 120);      // 越界收回 120
+await check("步数上限：常量与三处用法一致（1–500），正是 500 与 501 的边界", () => {
+  assert.equal(MAX_STEPS, 500);
+  assert.equal(normalizeConfig({ maxSteps: 500 }).maxSteps, 500);
+  assert.equal(normalizeConfig({ maxSteps: 501 }).maxSteps, 500);      // 越界收回 500
   assert.equal(normalizeConfig({ maxSteps: 1 }).maxSteps, 1);
   assert.equal(normalizeConfig({ maxSteps: 0 }).maxSteps, 1);
-  // 保存校验：120 通过，121 报错（错误文案里带动态的 MAX_STEPS）
-  assert.equal(validateConfigInput({ maxSteps: 120 }, DEFAULTS).ok, true);
-  const bad = validateConfigInput({ maxSteps: 121 }, DEFAULTS);
+  // 保存校验：500 通过，501 报错（错误文案里带动态的 MAX_STEPS）
+  assert.equal(validateConfigInput({ maxSteps: 500 }, DEFAULTS).ok, true);
+  const bad = validateConfigInput({ maxSteps: 501 }, DEFAULTS);
   assert.equal(bad.ok, false);
-  assert.match(bad.errors.join("|"), /最大步数要在 1 到 120 之间/);
+  assert.match(bad.errors.join("|"), /最大步数要在 1 到 500 之间/);
+  // 默认值没动
+  assert.equal(DEFAULTS.maxSteps, 12);
+  assert.equal(normalizeConfig(null).maxSteps, 12);
+});
+await check("超时上限：10–7200 秒（2 小时），7200 允许、7201 拒；默认 300 没动", () => {
+  assert.equal(MAX_TIMEOUT_SEC, 7200);
+  assert.equal(normalizeConfig({ timeoutSec: 7200 }).timeoutSec, 7200);
+  assert.equal(normalizeConfig({ timeoutSec: 7201 }).timeoutSec, 7200);    // 越界收回上限
+  assert.equal(normalizeConfig({ timeoutSec: 999999 }).timeoutSec, 7200);
+  assert.equal(normalizeConfig({ timeoutSec: 5 }).timeoutSec, 10);
+  assert.equal(validateConfigInput({ timeoutSec: 7200 }, DEFAULTS).ok, true);
+  const bad = validateConfigInput({ timeoutSec: 7201 }, DEFAULTS);
+  assert.equal(bad.ok, false);
+  assert.match(bad.errors.join("|"), /超时要 10 到 7200 秒/);
+  assert.equal(DEFAULTS.timeoutSec, 300);
+  assert.equal(normalizeConfig(null).timeoutSec, 300);
+});
+await check("并发上限：1–12，12 允许、13 拒；默认 2 没动", () => {
+  assert.equal(MAX_CONCURRENT, 12);
+  assert.equal(normalizeConfig({ maxConcurrent: 12 }).maxConcurrent, 12);
+  assert.equal(normalizeConfig({ maxConcurrent: 13 }).maxConcurrent, 12);  // 越界收回上限
+  assert.equal(normalizeConfig({ maxConcurrent: 99 }).maxConcurrent, 12);
+  assert.equal(normalizeConfig({ maxConcurrent: 0 }).maxConcurrent, 1);
+  assert.equal(validateConfigInput({ maxConcurrent: 12 }, DEFAULTS).ok, true);
+  const bad = validateConfigInput({ maxConcurrent: 13 }, DEFAULTS);
+  assert.equal(bad.ok, false);
+  assert.match(bad.errors.join("|"), /并发上限要 1 到 12/);
+  assert.equal(DEFAULTS.maxConcurrent, 2);
+  assert.equal(normalizeConfig(null).maxConcurrent, 2);
+});
+await check("没动的两个上限：maxOutputBytes 200000、maxRuns 500 原样", () => {
+  assert.equal(normalizeConfig({ maxOutputBytes: 200000 }).maxOutputBytes, 200000);
+  assert.equal(validateConfigInput({ maxOutputBytes: 200001 }, DEFAULTS).ok, false);
+  assert.equal(normalizeConfig({ maxRuns: 500 }).maxRuns, 500);
+  assert.equal(validateConfigInput({ maxRuns: 501 }, DEFAULTS).ok, false);
 });
 await check("保存校验：合法值通过并保留未提到的字段", () => {
   const cur = normalizeConfig({ defaultModel: "model_x", allowedTools: ["hands_read"] });
@@ -357,12 +393,20 @@ await check("页面内联脚本：无变化时不重写 DOM（防 1.8s 轮询重
   assert.ok(!/\$\("cards"\)\.innerHTML\s*=/.test(inlineScript), "renderCards 仍在无条件重写 cards.innerHTML");
 });
 
-await check("页面：步数输入框与提示都是 1–120（跟 config.MAX_STEPS 一致），没有残留 1–50", () => {
-  assert.match(pageHtml, /id="s-steps"[^>]*max="120"/);
-  assert.match(pageHtml, /id="q-steps"[^>]*max="120"/);
-  assert.match(pageHtml, /最大步数（1–120）/);
+await check("页面：步数/超时/并发输入框与提示都是新上限（500 / 7200 / 12），没有残留 120 / 1800 / 1–5", () => {
+  assert.match(pageHtml, /id="s-steps"[^>]*max="500"/);
+  assert.match(pageHtml, /id="q-steps"[^>]*max="500"/);
+  assert.match(pageHtml, /最大步数（1–500）/);
+  assert.match(pageHtml, /id="s-timeout"[^>]*max="7200"/);
+  assert.match(pageHtml, /10–7200/);
+  assert.match(pageHtml, /id="s-conc"[^>]*max="12"/);
+  assert.match(pageHtml, /并发上限（1–12）/);
+  // 旧上限不许再出现在页面里
+  assert.ok(!/最大步数（1–120）/.test(pageHtml), "页面还留着 1–120");
+  assert.ok(!/max="120"/.test(pageHtml), "页面还有 max=120 的输入框");
+  assert.ok(!/10–1800/.test(pageHtml), "页面还留着 10–1800");
+  assert.ok(!/并发上限（1–5）/.test(pageHtml), "页面还留着 1–5");
   assert.ok(!/最大步数（1–50）/.test(pageHtml), "页面还留着 1–50");
-  assert.ok(!/max="50"/.test(pageHtml), "页面还有 max=50 的输入框");
 });
 
 await check("页面：接入了 resume（续跑按钮 + 提示条 + 接入说明里的用法/限制）", () => {
@@ -1164,6 +1208,224 @@ await check("端到端：图库服务坏了（ingest 抛）→ apply 仍 active�
   });
 });
 
+
+// ── 0.1.37 工具自由配置 + 中文短名 + 页面 ────────────────────────────
+const TL = await import("../lib/tool-labels.mjs");
+const CFG = await import("../lib/config.mjs");
+
+await check("0.1.37 配置：allowedTools 不再被砍成那 5 个 hands（任意宿主工具都收）", () => {
+  const c = normalizeConfig({ allowedTools: ["hands_read", "draw", "qq_send_gallery", "inscription_search"] });
+  assert.deepEqual(c.allowedTools, ["hands_read", "draw", "qq_send_gallery", "inscription_search"]);
+  // 顺序保留、去重
+  const d = normalizeConfig({ allowedTools: ["draw", "hands_read", "draw", "qq_say"] });
+  assert.deepEqual(d.allowedTools, ["draw", "hands_read", "qq_say"]);
+});
+await check("0.1.37 配置：老配置三种形态都不读坏（空 / 只有手工具 / 带未知工具）", () => {
+  assert.deepEqual(normalizeConfig({ allowedTools: [] }).allowedTools, []);
+  assert.deepEqual(normalizeConfig({ allowedTools: [...HANDS_TOOLS] }).allowedTools, HANDS_TOOLS);
+  const legacy = normalizeConfig({ allowedTools: ["hands_read", "some_old_tool"] });
+  assert.deepEqual(legacy.allowedTools, ["hands_read", "some_old_tool"]);   // 未知工具留着不报错
+  // 没有 allowedTools 字段 → 默认还是那 5 个 hands（老用户不裸奔）
+  assert.deepEqual(normalizeConfig({}).allowedTools, HANDS_TOOLS);
+});
+await check("0.1.37 配置：写法不对的工具名被丢、超长的封顶、字符串也行", () => {
+  assert.deepEqual(normalizeConfig({ allowedTools: ["ok_tool", "Bad-Name!", "  ", "draw"] }).allowedTools, ["ok_tool", "draw"]);
+  assert.deepEqual(normalizeConfig({ allowedTools: "draw\nqq_say,hands_read" }).allowedTools, ["draw", "qq_say", "hands_read"]);
+  const many = Array.from({ length: CFG.MAX_ALLOWED_TOOLS + 20 }, (_, i) => "t" + i);
+  assert.equal(normalizeConfig({ allowedTools: many }).allowedTools.length, CFG.MAX_ALLOWED_TOOLS);
+  // 保存校验：超上限要报错（不是静默截断）
+  const over = validateConfigInput({ allowedTools: many }, normalizeConfig(null));
+  assert.equal(over.ok, false);
+  assert.match(over.errors.join("|"), /工具勾太多了/);
+});
+await check("0.1.37 保存校验：任意工具都通过；写法不对才报错（不认「宿不认得」）", () => {
+  const ok = validateConfigInput({ allowedTools: ["draw", "qq_send_gallery", "whatever_new_tool"] }, normalizeConfig(null));
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.value.allowedTools, ["draw", "qq_send_gallery", "whatever_new_tool"]);
+  const bad = validateConfigInput({ allowedTools: ["draw", "not a tool"] }, normalizeConfig(null));
+  assert.equal(bad.ok, false);
+  assert.match(bad.errors.join("|"), /工具名写法不对/);
+});
+await check("0.1.37 写类判断：那三条 hands 一定算；画图/发消息/写盘也算；查询类不算", () => {
+  for (const n of ["hands_write", "hands_run", "hands_node"]) assert.equal(TL.isWriteToolName(n), true, n);
+  for (const n of ["draw", "draw_batch", "qq_send_gallery", "qq_send_message", "qq_group_say", "selfie", "self_portrait", "image_text", "loop_round", "computer_task", "whale_song_sing"]) {
+    assert.equal(TL.isWriteToolName(n), true, n + " 应是写类");
+  }
+  for (const n of ["hands_list", "hands_read", "draw_task", "image_view", "qq_group_read", "qq_list_recipients", "inscription_search", "studio_workflow", "image_workflows", "subagent_status", "self_wake_status", "search_web"]) {
+    assert.equal(TL.isWriteToolName(n), false, n + " 不该算写类");
+  }
+});
+await check("0.1.37 中文短名：内置表覆盖 hands 5 个 + 常见工具；查不到返回空（不编）", () => {
+  for (const n of HANDS_TOOLS) assert.ok(TL.TOOL_LABELS[n], n + " 应有中文短名");
+  assert.equal(TL.TOOL_LABELS.hands_list, "列目录");
+  assert.equal(TL.TOOL_LABELS.hands_read, "读文件");
+  assert.equal(TL.TOOL_LABELS.hands_write, "写文件");
+  assert.equal(TL.TOOL_LABELS.hands_run, "跑命令");
+  assert.equal(TL.TOOL_LABELS.hands_node, "跑脚本");
+  assert.ok(TL.TOOL_LABELS.draw && TL.TOOL_LABELS.inscription_search && TL.TOOL_LABELS.qq_send_gallery);
+  assert.equal(TL.TOOL_LABELS.totally_unknown_tool, undefined);
+  assert.ok(Object.keys(TL.TOOL_LABELS).length >= 80, "内置短名表太少");
+});
+await check("0.1.37 中文短名：宿主描述里抽一句（短、纯中文优先、不编）", () => {
+  assert.equal(TL.shortLabelFromDescription("列出目录内容。path 省略时列出工作目录；depth 为递归层数，默认 1。"), "列出目录内容");
+  assert.equal(TL.shortLabelFromDescription("hello world"), "");              // 纯英文不给中文
+  assert.equal(TL.shortLabelFromDescription(""), "");
+  const long = TL.shortLabelFromDescription("这是一段特别特别长的中文工具描述，长到超过二十四个字的上限了，应该被截断掉");
+  assert.ok(long.length <= TL.SHORT_MAX, "应截到 SHORT_MAX 以内，实得 " + long.length);
+  assert.ok(long.endsWith("…"), "截断了应带省略号");
+});
+await check("0.1.37 分组：hand/image/qq/memory/agent/web/voice/other 归得对", () => {
+  assert.equal(TL.groupOfTool("hands_read"), "hand");
+  assert.equal(TL.groupOfTool("draw"), "image");
+  assert.equal(TL.groupOfTool("studio_workflow"), "image");
+  assert.equal(TL.groupOfTool("qq_send_gallery"), "qq");
+  assert.equal(TL.groupOfTool("inscription_search"), "memory");
+  assert.equal(TL.groupOfTool("subagent_run"), "agent");
+  assert.equal(TL.groupOfTool("search_web"), "web");
+  assert.equal(TL.groupOfTool("speak"), "voice");
+  assert.equal(TL.groupOfTool("whatever_else"), "other");
+});
+await check("0.1.37 工具目录：卡片带中文短名/是否写类/是否已选/是否可用，已选置顶", () => {
+  const tools = [
+    { name: "hands_read", description: "读取文本文件。offset 为起始行……" },
+    { name: "draw", description: "画一张图（也用来生成照片）。" },
+    { name: "custom_tool", description: "自定义工具的中文说明。其余的话。" },
+    { name: "en_only", description: "do something nice" },
+  ];
+  const cat = TL.toolCatalog(tools, ["draw", "gone_tool"], new Set(["hands_read", "draw", "custom_tool", "en_only"]));
+  const by = Object.fromEntries(cat.cards.map((c) => [c.name, c]));
+  assert.equal(by.hands_read.label, "读文件");                 // 内置表优先（hands_read = 读文件）
+  assert.equal(by.draw.label, "画一张图");
+  assert.equal(by.custom_tool.label, "自定义工具的中文说明");   // 从宿主描述里抽
+  assert.equal(by.en_only.label, "");                          // 纯英文 → 没有中文短名
+  assert.equal(by.hands_read.write, false);
+  assert.equal(by.draw.write, true);
+  assert.equal(by.draw.selected, true);
+  assert.equal(by.hands_read.selected, false);
+  assert.equal(by.gone_tool.selected, true);                   // 选过但宿主没有
+  assert.equal(by.gone_tool.installed, false);
+  assert.equal(cat.cards[0].selected, true, "已选的应排在最前面");
+  assert.ok(cat.groups.length > 0 && cat.groups.every((g) => g.id && g.title));
+});
+await check("0.1.37 页面：工具区有搜索框/全选/清空/计数/分组骨架，不再写死 5 个 hands 复选框", () => {
+  assert.match(pageHtml, /id="s-tool-q"/);
+  assert.match(pageHtml, /id="s-tools-all"/);
+  assert.match(pageHtml, /id="s-tools-none"/);
+  assert.match(pageHtml, /id="s-tools-count"/);
+  assert.match(pageHtml, /id="s-tools"/);
+  assert.match(pageHtml, /搜工具：中文名或英文名都行/);
+  assert.ok(!/data-tool value="hands_list"/.test(pageHtml), "页面上不该再写死 hands_list 复选框");
+});
+await check("0.1.37 页面脚本：工具面板相关函数都在（renderTools/initToolPanel/toolMatches）", () => {
+  assert.match(inlineScript, /function renderTools\(\)/);
+  assert.match(inlineScript, /function initToolPanel\(\)/);
+  assert.match(inlineScript, /function toolMatches\(/);
+  assert.match(inlineScript, /function toolGroupTitle\(/);
+  assert.match(inlineScript, /TOOL_SEL = new Set\(/);
+  assert.match(inlineScript, /data-tool/);
+  assert.match(inlineScript, /c\.label/);                       // 中文短名从接口拿，不是写死
+  assert.match(inlineScript, /s-tool-q/);                        // 搜索框接线
+  assert.match(inlineScript, /initToolPanel\(\);/);              // fillSettings 里调它
+  assert.match(inlineScript, /const tools = \[\.\.\.TOOL_SEL\];/);   // 保存走 TOOL_SEL
+});
+await check("0.1.37 页面：只读/可写切换会重算「真给几个工具」，空状态有文案", () => {
+  assert.match(inlineScript, /真给模型的是/);
+  assert.match(inlineScript, /宿主没有可用工具/);
+  assert.match(inlineScript, /没有匹配「/);
+  assert.match(inlineScript, /已选 <b>/);
+});
+await check("过程按钮：再点一次收起过程，同时停掉轮询", () => {
+  assert.match(inlineScript, /SELECTED === r\.id \? "收起" : "看过程"/);
+  assert.match(inlineScript, /if \(SELECTED === id\) \{[\s\S]*?SELECTED = null;[\s\S]*?clearInterval\(PROC_TIMER\)/);
+  assert.match(inlineScript, /procBox\.hidden = true/);
+});
+await check("0.1.37 页面：工具分组标题可点击展开/收起，搜索时全部展开，默认全收起并记住展开状态", () => {
+  assert.match(inlineScript, /TOOL_OPEN/);
+  assert.match(inlineScript, /data-toggle-group/);
+  assert.match(pageHtml, /\.tw-g\.closed>h5::before/);
+  assert.match(inlineScript, /!q && !TOOL_OPEN\.has\(g\.id\)/);
+  assert.match(inlineScript, /localStorage\.getItem\(TOOL_OPEN_KEY/);
+  assert.match(inlineScript, /localStorage\.setItem\(TOOL_OPEN_KEY/);
+  assert.match(inlineScript, /loadToolOpen\(\)/);
+});
+await check("0.1.37 state 接口：带 tools.cards（含 label/写类/已选/可用）+ groups + selectedCount", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "ok", tools: ["hands_list", "hands_read", "hands_write", "draw", "qq_send_gallery"] });
+    await applyPlugin(ctx);
+    const api = state.apis.get("/plugins/buddy-credits/subagent/state");
+    let body = null;
+    await api({}, { writeHead() {}, end(s) { body = s; } });
+    const j = JSON.parse(body);
+    assert.equal(j.ok, true);
+    assert.ok(j.tools && Array.isArray(j.tools.cards), "state 应带 tools.cards");
+    const names = j.tools.cards.map((c) => c.name);
+    assert.ok(names.includes("draw") && names.includes("hands_list"));
+    const draw = j.tools.cards.find((c) => c.name === "draw");
+    assert.equal(draw.label, "画一张图");
+    assert.equal(draw.write, true);
+    assert.equal(j.tools.total, 5);
+    assert.ok(Array.isArray(j.tools.groups) && j.tools.groups.length > 0);
+    assert.equal(typeof j.tools.selectedCount, "number");
+  });
+});
+await check("0.1.37 端到端：allowedTools 挂任意工具，subagent_run 能把它们给模型", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "完事", tools: ["hands_list", "draw", "qq_send_gallery", "inscription_search"] });
+    // 设置里挂非 hands 工具
+    ctx.config.read = async () => ({ allowedTools: ["hands_list", "draw", "qq_send_gallery", "inscription_search"], defaultMode: "read-only" });
+    let seenTools = null;
+    ctx.llm.chat = async (o) => { if (!seenTools) seenTools = (o.tools || []).map((t) => t.function.name); return { text: "完事", toolCalls: [] }; };
+    await applyPlugin(ctx);
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "看看", wait: true }, { permission: "full" }));
+    assert.equal(out.ok, true);
+    assert.ok(seenTools, "模型应收到工具清单");
+    // read-only：画图/发图是写类 → 被滤掉；只剩 hands_list
+    // read-only：draw / qq_send_gallery 是写类 → 滤掉；inscription_search 是查询类 → 留着
+    assert.deepEqual(seenTools.sort(), ["hands_list", "inscription_search"]);
+  });
+});
+await check("0.1.37 端到端：可写模式下非 hands 工具真的给了模型；写类也在", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "完事", tools: ["hands_list", "draw", "qq_send_gallery"] });
+    ctx.config.read = async () => ({ allowedTools: ["hands_list", "draw", "qq_send_gallery"], defaultMode: "workspace-write" });
+    let seenTools = null;
+    ctx.llm.chat = async (o) => { if (!seenTools) seenTools = (o.tools || []).map((t) => t.function.name); return { text: "完事", toolCalls: [] }; };
+    await applyPlugin(ctx);
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "画张图", mode: "workspace-write", wait: true }, { permission: "full" }));
+    assert.equal(out.ok, true);
+    assert.deepEqual(seenTools.sort(), ["draw", "hands_list", "qq_send_gallery"]);
+  });
+});
+await check("0.1.37 端到端：subagent_run 的 tools 参数只能从白名单里挑（白名单外的被忽略）", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "完事", tools: ["hands_list", "hands_read", "draw", "qq_send_gallery"] });
+    ctx.config.read = async () => ({ allowedTools: ["hands_list", "draw"], defaultMode: "workspace-write" });
+    let seenTools = null;
+    ctx.llm.chat = async (o) => { if (!seenTools) seenTools = (o.tools || []).map((t) => t.function.name); return { text: "完事", toolCalls: [] }; };
+    await applyPlugin(ctx);
+    // 传了白名单外的 qq_send_gallery → 应被忽略；hands_read 也不在白名单里 → 忽略
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "看看", tools: ["draw", "qq_send_gallery", "hands_read"], mode: "workspace-write", wait: true }, { permission: "full" }));
+    assert.equal(out.ok, true);
+    assert.deepEqual(seenTools, ["draw"]);
+  });
+});
+await check("0.1.37 端到端：白名单里的工具宿主没装 → 走 tools_missing 容错，不判失败", async () => {
+  await withIsolated(async () => {
+    const { ctx, state } = makeCtx({ reply: "照这样", tools: ["hands_list"] });   // draw 没装
+    ctx.config.read = async () => ({ allowedTools: ["hands_list", "draw"], defaultMode: "workspace-write" });
+    await applyPlugin(ctx);
+    const out = JSON.parse(await state.registered.get("subagent_run").run({ task: "看看", mode: "workspace-write", wait: true }, { permission: "full" }));
+    assert.equal(out.ok, true);
+    const st = JSON.parse(await state.registered.get("subagent_status").run({ id: out.id }));
+    const miss = st.events.find((e) => e.type === "tools_missing");
+    assert.ok(miss, "应有 tools_missing 事件");
+    assert.ok(JSON.stringify(miss).includes("draw"));
+  });
+});
+await check("0.1.37 版本号：plugin.yaml 是 0.1.37", async () => {
+  const yaml = await readFile(new URL("../plugin.yaml", import.meta.url), "utf8");
+  assert.match(yaml, /^version:\s*"?0\.1\.37"?\s*$/m);
+});
 console.log("");
 console.log(`结果：${pass} 项通过，${fail} 项失败`);
 process.exit(fail ? 1 : 0);

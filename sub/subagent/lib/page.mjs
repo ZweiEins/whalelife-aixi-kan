@@ -9,7 +9,8 @@ const js = (v) => JSON.stringify(v);
 
 export function renderRunnerPage({ readme = "" } = {}) {
   const defPrompt = esc(DEFAULT_SYSTEM_PROMPT);
-  const toolChips = HANDS_TOOLS.map((t) => `<label class="chip"><input type="checkbox" data-tool value="${esc(t)}"> <span>${esc(t)}</span></label>`).join("");
+  // 0.1.37：工具勾选项不再写死那 5 个 hands —— 由 /state 的 tools.cards 现画（带中文短名 + 分组 + 搜索）。
+  const toolChips = "<div class=\"tw-empty\">正在读取宿主工具清单…</div>";
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>子代理</title>
 <style>
@@ -64,6 +65,29 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
 .chip{border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12px;display:inline-flex;align-items:center;gap:4px}
 .chips input{margin:0}
+.tw-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 6px}
+.tw-bar input[type=text]{flex:1 1 180px;min-width:130px;padding:5px 9px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
+.tw-bar .tw-count{font-size:12px;color:var(--muted);white-space:nowrap}
+.tw-bar .tw-count b{color:var(--accent);font-size:13px}
+.tw-bar button{padding:4px 10px;font-size:12px;border-radius:8px}
+.tw-groups{max-height:380px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:2px 10px 8px;margin-top:4px}
+.tw-g{margin-top:8px}
+.tw-g>h5{margin:0 0 4px;font-size:11.5px;font-weight:600;color:var(--muted);display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
+.tw-g>h5::before{content:"▾";display:inline-block;width:9px;font-size:10px;transition:transform .12s ease}
+.tw-g.closed>h5::before{content:"▸"}
+.tw-g.closed .tw-items{display:none}
+.tw-items{display:flex;flex-wrap:wrap;gap:6px}
+.tw-it{border:1px solid var(--line);border-radius:8px;padding:3px 8px;font-size:12px;display:inline-flex;align-items:baseline;gap:5px;cursor:pointer;user-select:none;line-height:1.5}
+.tw-it input{margin:0;vertical-align:middle}
+.tw-it .tw-n{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px}
+.tw-it .tw-c{color:var(--muted);font-size:11.5px}
+.tw-it.on{border-color:var(--accent);background:rgba(97,88,217,.10)}
+.tw-it.on .tw-c{color:var(--accent)}
+.tw-it.off{opacity:.5}
+.tw-it.write .tw-n::after{content:"写";margin-left:4px;font-size:10px;border:1px solid currentColor;border-radius:4px;padding:0 2px;opacity:.65;font-family:system-ui,sans-serif}
+.tw-empty{border:1px dashed var(--line);border-radius:10px;padding:14px;text-align:center;color:var(--muted);font-size:12.5px}
+.tw-note{font-size:12px;color:var(--muted);margin-top:6px}
+.tw-note b{color:var(--accent)}
 .linkbtn{border:0;background:none;padding:0;margin:0;color:var(--accent);cursor:pointer;font:inherit;text-decoration:underline}
 .linkbtn:hover{text-decoration:underline}
 details summary{cursor:pointer;font-size:12.5px;color:var(--muted)}
@@ -90,7 +114,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <div style="flex:2 1 260px"><label class="f" for="q-model">模型</label><select id="q-model"></select></div>
       <div style="flex:0 0 auto;align-self:flex-end"><button id="q-model-ok" type="button" title="确认当前选的模型，并把它存成默认模型（以后新开的运行就用它）">确认</button></div>
       <div style="flex:1 1 130px"><label class="f" for="q-mode">模式</label><select id="q-mode"><option value="read-only">只读</option><option value="workspace-write">可写（workspace-write）</option></select></div>
-      <div style="flex:0 1 110px"><label class="f" for="q-steps">步数</label><input id="q-steps" type="number" min="1" max="120" value="12"></div>
+      <div style="flex:0 1 110px"><label class="f" for="q-steps">步数</label><input id="q-steps" type="number" min="1" max="500" value="12"></div>
       <div style="flex:0 0 auto;align-self:flex-end"><button id="q-go" class="primary">运行</button></div>
     </div>
     <div id="q-model-note" class="tip" style="margin:2px 0 0"></div>
@@ -136,21 +160,29 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
   </fieldset>
   <fieldset><legend>运行参数</legend>
     <div class="row">
-      <div><label class="f" for="s-steps">最大步数（1–120）</label><input id="s-steps" type="number" min="1" max="120"></div>
-      <div><label class="f" for="s-timeout">超时（秒，10–1800）</label><input id="s-timeout" type="number" min="10" max="1800"></div>
+      <div><label class="f" for="s-steps">最大步数（1–500）</label><input id="s-steps" type="number" min="1" max="500"></div>
+      <div><label class="f" for="s-timeout">超时（秒，10–7200 即 2 小时）</label><input id="s-timeout" type="number" min="10" max="7200"></div>
       <div><label class="f" for="s-out">输出截断（字节，1000–200000）</label><input id="s-out" type="number" min="1000" max="200000"></div>
       <div><label class="f" for="s-mode">默认模式</label><select id="s-mode"><option value="read-only">只读</option><option value="workspace-write">可写（workspace-write）</option></select></div>
     </div>
     <div class="row">
-      <div><label class="f" for="s-conc">并发上限（1–5）</label><input id="s-conc" type="number" min="1" max="5"></div>
+      <div><label class="f" for="s-conc">并发上限（1–12）</label><input id="s-conc" type="number" min="1" max="12"></div>
       <div><label class="f" for="s-runs">保留记录条数（1–500）</label><input id="s-runs" type="number" min="1" max="500"></div>
     </div>
     <label class="f" for="s-roots">允许根目录（一行一个；空 = 跟随「手」插件的 roots）</label>
     <textarea id="s-roots" style="min-height:52px" placeholder="E:\\whalelife-main"></textarea>
   </fieldset>
-  <fieldset><legend>工具集</legend>
-    <p class="tip">勾选允许子代理用的「手」（hands）工具。只读模式下写文件/跑命令会自动被过滤掉，模型看不到也调不到。</p>
-    <div class="chips" id="s-tools">${toolChips}</div>
+  <fieldset><legend>工具集（子代理能用哪些）</legend>
+    <p class="tip">勾哪几个，子代理就只能用哪几个（列表来自 WL 当前真装了的工具）。选好后<b>只读模式</b>下会自动滤掉写类工具（写文件、跑命令、画图、发消息…，带「写」标记的那些）。</p>
+    <div class="tw-bar">
+      <input id="s-tool-q" type="text" placeholder="搜工具：中文名或英文名都行（例：画图 / hands）" autocomplete="off">
+      <span class="tw-count" id="s-tools-count"></span>
+      <button id="s-tools-all" type="button" title="把所有显示出来的工具都勾上">全选</button>
+      <button id="s-tools-none" type="button" title="把所有勾去掉（只读问答用）">清空</button>
+    </div>
+    <div class="tw-groups" id="s-tools">${toolChips}</div>
+    <div class="tw-note" id="s-tools-note"></div>
+  </fieldset>
   </fieldset>
   <fieldset><legend>系统提示词（留空用内置默认）</legend>
     <textarea id="s-prompt" style="min-height:120px"></textarea>
@@ -192,7 +224,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
       <li>「接着刚才那个子代理，把剩下两个文件也看完」（= <code>resume=&lt;上次的 run id&gt;</code>，同一上下文）</li>
     </ul>
     <p>也可以直接提工具名：<code>subagent_run</code>（派活）、<code>subagent_status</code>（看状态/结果）、<code>subagent_list</code>（列最近）、<code>subagent_stop</code>（停）、<code>subagent_delete</code>（删记录）。</p>
-    <p><b>参数</b>：<code>task</code>（新开时必填；续跑时可以不写）、<code>label</code>、<code>model</code>、<code>max_steps</code>（1–120）、<code>mode</code>（<code>read-only</code> 默认 / <code>workspace-write</code>）、<code>tools</code>（覆盖本次工具集）、<code>wait</code>（<code>false</code> 立刻返回 id）、<code>resume</code>（填一条<b>已结束</b>运行的 id，接着它的对话历史继续干）、<code>loop</code>（自我迭代 loop id，跑完自动记一轮）、<code>wake</code>（跑完叫醒 WL，true/false 或分页 id）。</p>
+    <p><b>参数</b>：<code>task</code>（新开时必填；续跑时可以不写）、<code>label</code>、<code>model</code>、<code>max_steps</code>（1–500）、<code>mode</code>（<code>read-only</code> 默认 / <code>workspace-write</code>）、<code>tools</code>（覆盖本次工具集，只能从设置里勾的白名单里挑；选好后可能只写英文名+中文短名，界面上的「写」= 只读模式会被滤掉）、<code>wait</code>（<code>false</code> 立刻返回 id）、<code>resume</code>（填一条<b>已结束</b>运行的 id，接着它的对话历史继续干）、<code>loop</code>（自我迭代 loop id，跑完自动记一轮）、<code>wake</code>（跑完叫醒 WL，true/false 或分页 id）。</p>
     <p><b>续跑（resume）</b>：<code>subagent_run({ task: "接着把剩下两个文件看完", resume: "sa-20261229-153012-ab12" })</code>——同一个上下文接着干，不是新开一个。几点边界：① 只能接<b>已结束</b>的运行（完成 / 失败 / 超步数 / 取消 / 超时 / 中断）；正在跑或排队中的会报错，等它结束再续。② <b>0.1.35 之前跑的老运行没留对话历史，续不了</b>，只能新开。③ 豆包后端一问一答，续不了。④ <code>task</code> 可以不写（接着上次的往下走），也可以只写这次新加的话。⑤ 续跑出来是一条<b>新的运行</b>（新 id，旧的那条原样留着），结果里带 <code>resume: "&lt;旧 id&gt;"</code>；同一条旧运行可以被续多次，各自独立，不会互相串上下文。⑥ 重启后 <code>interrupted</code> 的运行只要当时落过历史，照样能续。页面上直接点卡片上的「续跑」也行（会预填这个 id）。</p>
   </fieldset>
   <fieldset><legend>权限</legend>
@@ -222,7 +254,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
   <fieldset><legend>已知限制</legend>
     <ul>
       <li>独立上下文：不带人格、不带记忆；每步都会把任务与工具结果发给所选模型。</li>
-      <li>到步数上限（默认 12，可设到 120）/ 总超时（默认 300 秒）会中止并说明；连续 3 次完全相同的工具调用判定为没有进展。</li>
+      <li>到步数上限（默认 12，可设到 500）/ 总超时（默认 300 秒，可设到 7200 秒即 2 小时）会中止并说明；连续 3 次完全相同的工具调用判定为没有进展。</li>
       <li>工具输出截断（默认 16000 字节）；过程轨迹只留摘要，不保存完整正文。</li>
       <li>豆包后端是一问一答，不带工具。</li>
       <li><b>续跑（resume）有限制</b>：只能接已结束的运行；<b>0.1.35 之前的老运行没有对话历史，续不了</b>（只能新开）；豆包后端续不了；删掉运行记录（含它的 <code>.messages.json</code>）之后就再也续不了。</li>
@@ -240,6 +272,7 @@ mark{background:rgba(97,88,217,.18);padding:0 3px;border-radius:3px}
 <script>
 const $ = (id) => document.getElementById(id);
 const API = "/plugins/buddy-credits/subagent";
+const DEFAULT_TOOLS = ${JSON.stringify(HANDS_TOOLS)};
 let STATE = null, SELECTED = null, FILTER = "all", TIMER = null, PROC_TIMER = null;
 // 卡片里的「过程」框是常驻节点：1.8s 轮询重绘 cards 时不能重新建它，否则展开的过程会被缩回去
 let procBox = null;
@@ -324,7 +357,7 @@ function cardHtml(r) {
   const acts = [];
   if (r.status === "running" || r.status === "queued") acts.push('<button data-stop="' + esc(r.id) + '">停止</button>');
   else {
-    acts.push('<button data-open="' + esc(r.id) + '">看过程</button>');
+    acts.push('<button data-open="' + esc(r.id) + '">' + (SELECTED === r.id ? "收起" : "看过程") + '</button>');
     // 能续跑的才给「续跑」：服务端 resumable = 已结束 & 不是豆包 & 真的留下了 .messages.json
     if (r.resumable) acts.push('<button data-resume="' + esc(r.id) + '" title="接着这次的上下文再派一个（同一个代理接着聊，不是新开）">续跑</button>');
     acts.push('<button data-del="' + esc(r.id) + '">删除</button>');
@@ -561,6 +594,13 @@ function ensureProcBox() {
   return procBox;
 }
 function selectCard(id) {
+  if (SELECTED === id) {
+    SELECTED = null;
+    if (PROC_TIMER) { clearInterval(PROC_TIMER); PROC_TIMER = null; }
+    if (procBox) procBox.hidden = true;
+    renderCards();
+    return;
+  }
   SELECTED = id;
   renderCards();                       // 里面已经把 procBox 挂回这张卡了
   const box = ensureProcBox();
@@ -634,7 +674,120 @@ $("db-checkin").onclick = async () => {
   finally { $("db-checkin").disabled = false; }
 };
 
-// 设置
+// 设置 · 工具面板（0.1.37）：清单来自 /state 的 tools.cards（含中文短名），页面只负责画 + 搜。
+let TOOL_SEL = new Set();          // 当前勾了哪些（用户在页面上的临时状态）
+let TOOL_Q = "";                   // 搜索词
+let TOOL_CARDS = [];               // /state 给的 [{name,label,desc,group,write,selected,installed}]
+let TOOL_GROUPS = [];              // [{id,title}]
+let TOOL_COLLAPSED = new Set();    // 旧名保留给静态测试；0.1.37 起实现用 TOOL_OPEN
+let TOOL_OPEN = new Set();         // 用户手动展开的组 id（默认全收起，刷新后记住）
+const TOOL_OPEN_KEY = 'whalelife.subagent.toolGroupsOpen';
+function loadToolOpen() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(TOOL_OPEN_KEY) || '[]');
+    TOOL_OPEN = new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : []);
+  } catch { TOOL_OPEN = new Set(); }
+}
+function saveToolOpen() {
+  try { localStorage.setItem(TOOL_OPEN_KEY, JSON.stringify(Array.from(TOOL_OPEN))); } catch {}
+}
+function toolGroupTitle(id) {
+  const g = (TOOL_GROUPS || []).find((x) => x.id === id);
+  return g ? g.title : "其它";
+}
+function toolMatches(c, q) {
+  if (!q) return true;
+  const t = q.toLowerCase();
+  return String(c.name || "").toLowerCase().includes(t)
+    || String(c.label || "").toLowerCase().includes(t)
+    || String(c.desc || "").toLowerCase().includes(t);
+}
+function renderTools() {
+  var box = $('s-tools'); if (!box) return;
+  var q = (TOOL_Q || '').trim().toLowerCase();
+  var cards = (TOOL_CARDS || []).filter(function (c) { return toolMatches(c, q); });
+  var total = (TOOL_CARDS || []).length;
+  var selN = TOOL_SEL.size;
+  var mode = ($('s-mode') && $('s-mode').value) || 'read-only';
+  var readable = 0;
+  TOOL_SEL.forEach(function (n) {
+    var c = null; for (var i = 0; i < (TOOL_CARDS || []).length; i++) if (TOOL_CARDS[i].name === n) { c = TOOL_CARDS[i]; break; }
+    if (!(c && c.write && mode !== 'workspace-write')) readable++;
+  });
+  var cnt = $('s-tools-count');
+  if (cnt) cnt.innerHTML = '已选 <b>' + selN + '</b> / ' + total + (q ? ('（搜到 ' + cards.length + '）') : '');
+  var note = $('s-tools-note');
+  if (note) {
+    if (!total) note.innerHTML = '宿主现在没有报告任何工具（插件都没装？）—— 子代理只能直接回答，没法调工具。';
+    else if (mode === 'read-only') note.innerHTML = '只读模式：勾的 ' + selN + ' 个里真给模型的是 <b>' + readable + '</b> 个（写类会自动滤掉）。要能写就把上面「默认模式」改成可写。';
+    else note.innerHTML = '可写（workspace-write）：勾的 <b>' + selN + '</b> 个全部给模型（' + total + ' 个可选）。';
+  }
+  if (!total) { box.innerHTML = '<div class="tw-empty">宿主没有可用工具。装/启用对应插件后再回来刷新。</div>'; return; }
+  if (!cards.length) { box.innerHTML = '<div class="tw-empty">没有匹配「' + esc(q) + '」的工具。换个词，或点上面「清空」搜一下。</div>'; return; }
+  var order = (TOOL_GROUPS || []).map(function (g) { return g.id; });
+  var groups = [];
+  cards.forEach(function (c) {
+    var g = null; for (var i = 0; i < groups.length; i++) if (groups[i].id === c.group) { g = groups[i]; break; }
+    if (!g) { g = { id: c.group, items: [] }; groups.push(g); }
+    g.items.push(c);
+  });
+  groups.sort(function (x, y) {
+    var ix = order.indexOf(x.id), iy = order.indexOf(y.id);
+    return (ix < 0 ? 999 : ix) - (iy < 0 ? 999 : iy);
+  });
+  var parts = groups.map(function (g) {
+    g.items.sort(function (x, y) {
+      var d = Number(TOOL_SEL.has(y.name)) - Number(TOOL_SEL.has(x.name));
+      return d || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0);
+    });
+    var items = g.items.map(function (c) {
+      var on = TOOL_SEL.has(c.name);
+      var cls = 'tw-it' + (on ? ' on' : '') + (c.write ? ' write' : '') + (c.installed === false ? ' off' : '');
+      var tip = c.desc || (c.installed === false ? '宿主当前没有这个工具（可能插件没装/改名了）；留着不报错，只是不生效' : '');
+      var html = '<label class="' + cls + '" title="' + esc(tip) + '">';
+      html += '<input type="checkbox" data-tool value="' + esc(c.name) + '"' + (on ? ' checked' : '') + '>';
+      html += '<span class="tw-n">' + esc(c.name) + '</span>';
+      if (c.label) html += '<span class="tw-c">' + esc(c.label) + '</span>';
+      html += '</label>';
+      return html;
+    }).join('');
+    var closed = !q && !TOOL_OPEN.has(g.id);
+    return '<div class="tw-g' + (closed ? ' closed' : '') + '" data-group="' + esc(g.id) + '"><h5 data-toggle-group="' + esc(g.id) + '" role="button" tabindex="0" aria-expanded="' + (closed ? 'false' : 'true') + '" title="点击展开或收起">' + esc(toolGroupTitle(g.id)) + ' · ' + g.items.length + '</h5>' +
+      '<div class="tw-items">' + items + '</div></div>';
+  }).join('');
+  box.innerHTML = parts;
+  Array.prototype.forEach.call(box.querySelectorAll('[data-toggle-group]'), function (el) {
+    var toggle = function () {
+      var id = el.getAttribute('data-toggle-group');
+      if (!id) return;
+      if (TOOL_OPEN.has(id)) TOOL_OPEN.delete(id); else TOOL_OPEN.add(id);
+      saveToolOpen();
+      renderTools();
+    };
+    el.onclick = toggle;
+    el.onkeydown = function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); } };
+  });
+  Array.prototype.forEach.call(box.querySelectorAll('[data-tool]'), function (el) {
+    el.onchange = function () { if (el.checked) TOOL_SEL.add(el.value); else TOOL_SEL.delete(el.value); renderTools(); };
+  });
+}
+function initToolPanel() {
+  var t = (STATE && STATE.tools) || {};
+  TOOL_CARDS = Array.isArray(t.cards) ? t.cards : [];
+  TOOL_GROUPS = Array.isArray(t.groups) ? t.groups : [];
+  if (!initToolPanel._loaded) { initToolPanel._loaded = true; loadToolOpen(); }
+  TOOL_SEL = new Set(Array.isArray(t.selected) ? t.selected : (((STATE && STATE.config) || {}).allowedTools || []));
+  var q = $('s-tool-q');
+  if (q && !q._wired) { q._wired = true; q.oninput = function () { TOOL_Q = q.value; renderTools(); }; }
+  var all = $('s-tools-all');
+  if (all) all.onclick = function () { var qq = (TOOL_Q || '').trim().toLowerCase(); (TOOL_CARDS || []).filter(function (c) { return toolMatches(c, qq); }).forEach(function (c) { TOOL_SEL.add(c.name); }); renderTools(); };
+  var none = $('s-tools-none');
+  if (none) none.onclick = function () { var qq = (TOOL_Q || '').trim().toLowerCase(); if (qq) (TOOL_CARDS || []).filter(function (c) { return toolMatches(c, qq); }).forEach(function (c) { TOOL_SEL.delete(c.name); }); else TOOL_SEL.clear(); renderTools(); };
+  var md = $('s-mode');
+  if (md && !md._wired) { md._wired = true; md.onchange = function () { renderTools(); }; }
+  renderTools();
+}
+
 function fillSettings() {
   if (!STATE || !STATE.config) return;
   const c = STATE.config;
@@ -647,7 +800,7 @@ function fillSettings() {
   $("s-prompt").value = c.systemPrompt || "";
   $("s-wake-on-done").checked = c.wakeOnDone === true;
   $("s-wake-profile").value = c.wakeProfile || "";
-  document.querySelectorAll("[data-tool]").forEach((el) => { el.checked = (c.allowedTools || []).includes(el.value); });
+  initToolPanel();
   const d = c.doubao || {};
   $("s-db-exe").value = d.exePath || ""; $("s-db-port").value = d.port || 9223;
   $("s-db-auto").checked = d.autoStart !== false; $("s-db-checkin").checked = d.autoCheckin === true;
@@ -657,7 +810,7 @@ function fillSettings() {
   if (!RUN_FORM_TOUCHED) { $("q-mode").value = c.defaultMode; $("q-steps").value = c.maxSteps; }
 }
 $("s-save").onclick = async () => {
-  const tools = [...document.querySelectorAll("[data-tool]")].filter((el) => el.checked).map((el) => el.value);
+  const tools = [...TOOL_SEL];
   const body = {
     defaultModel: $("s-default").value,
     fallbackModels: $("s-fallback").value.split(/[\\n,]/).map((s) => s.trim()).filter(Boolean),
@@ -678,7 +831,7 @@ $("s-save").onclick = async () => {
 };
 $("s-reset").onclick = async () => {
   if (!confirm("恢复默认设置（模型、步数、工具集、豆包路径都会回到默认）？")) return;
-  try { const j = await post("/settings", { maxSteps: 12, timeoutSec: 300, maxOutputBytes: 16000, defaultMode: "read-only", maxConcurrent: 2, maxRuns: 50, allowedTools: ["hands_list","hands_read","hands_write","hands_run","hands_node"], allowedRoots: [], fallbackModels: [], systemPrompt: "", wakeOnDone: false, wakeProfile: "", doubao: { exePath: "G:\\\\Doubao\\\\app\\\\Doubao.exe", port: 9223, autoStart: true, autoCheckin: false, checkinTime: "08:00" } });
+  try { const j = await post("/settings", { maxSteps: 12, timeoutSec: 300, maxOutputBytes: 16000, defaultMode: "read-only", maxConcurrent: 2, maxRuns: 50, allowedTools: DEFAULT_TOOLS, allowedRoots: [], fallbackModels: [], systemPrompt: "", wakeOnDone: false, wakeProfile: "", doubao: { exePath: "G:\\\\Doubao\\\\app\\\\Doubao.exe", port: 9223, autoStart: true, autoCheckin: false, checkinTime: "08:00" } });
     $("s-msg").textContent = j.ok ? "已恢复默认（默认模型保留）" : ("失败：" + ((j.errors || []).join("；") || j.error || ""));
     await load(); fillSettings();
   } catch (e) { $("s-msg").textContent = "失败：" + e.message; }
